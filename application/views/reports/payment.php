@@ -31,6 +31,8 @@
                         $is_monthly_pkg = (!empty($pkg_type) && $pkg_type === 'Monthly') || (!empty($package['package_type']) && $package['package_type'] === 'Monthly');
                         $row_gst_rate = isset($gst_rate) ? floatval($gst_rate) : 18.0;
                         $total_all_subtotal = 0;
+                        $total_all_acc = 0;
+                        $total_all_other = 0;
                         $total_all_gst = 0;
                         $total_all_sum = 0;
                         $total_all_paid = 0;
@@ -61,7 +63,13 @@
                                 // Other fee for this month from record or purchases
                                 $month_ym = !empty($month['date']) ? date('Y-m', strtotime($month['date'])) : '';
                                 $month_other_fee = !empty($other_fee_by_month) && !empty($month_ym) && isset($other_fee_by_month[$month_ym]) ? $other_fee_by_month[$month_ym] : 0;
-                                $display_other = !empty($month['other_fee']) ? (float)$month['other_fee'] : (float)$month_other_fee;
+                                // Monthly: Accounts Fee = Account Work; Other Fee = service packages only.
+                                // Turnover: keep existing either/or behavior for other_fee vs purchases.
+                                if ($is_monthly_pkg) {
+                                    $display_other = (float)($month['other_fee'] ?? 0) + (float)$month_other_fee;
+                                } else {
+                                    $display_other = !empty($month['other_fee']) ? (float)$month['other_fee'] : (float)$month_other_fee;
+                                }
 
                                 $row_fee = (float)($month['acc_fees'] ?? 0) + $display_other;
                                 $row_gst = ($row_gst_rate > 0 && !empty($gst_enabled) && $row_fee > 0) ? round(($row_fee * $row_gst_rate) / 100, 2) : 0;
@@ -86,6 +94,8 @@
                                 $running_balance = $opening_carry;
 
                                 $total_all_gst     += $row_gst;
+                                $total_all_acc     += (float)($month['acc_fees'] ?? 0);
+                                $total_all_other   += $display_other;
                                 $total_all_subtotal += $row_fee;
                                 $total_all_sum     += $row_total;
                                 $total_all_paid    += $display_paid;
@@ -136,8 +146,8 @@
                             <tr class="fw-bold">
                                 <th>Total</th>
                                 <th class="cell-right">--</th>
-                                <th class="cell-right"><?= (!empty($total_fees) && (float)$total_fees > 0) ? $this->amount->toDecimal($total_fees, false) : '--'; ?></th>
-                                <th class="cell-right"><?= !empty($total_other) ? $this->amount->toDecimal($total_other, false) : (!empty($total_other_fee) ? $this->amount->toDecimal($total_other_fee, false) : '--'); ?></th>
+                                <th class="cell-right"><?= $total_all_acc > 0 ? $this->amount->toDecimal($total_all_acc, false) : ((!empty($total_fees) && (float)$total_fees > 0) ? $this->amount->toDecimal($total_fees, false) : '--'); ?></th>
+                                <th class="cell-right"><?= $total_all_other > 0 ? $this->amount->toDecimal($total_all_other, false) : (!empty($total_other) ? $this->amount->toDecimal($total_other, false) : (!empty($total_other_fee) ? $this->amount->toDecimal($total_other_fee, false) : '--')); ?></th>
                                 <th class="cell-right"><?= $this->amount->toDecimal($total_all_subtotal, false); ?></th>
                                 <th class="cell-right"><?= $total_all_gst > 0 ? $this->amount->toDecimal($total_all_gst, false) : (!empty($gst_amount) ? $this->amount->toDecimal($gst_amount, false) : '--'); ?></th>
                                 <th class="cell-right"><?= $this->amount->toDecimal($total_all_sum, false); ?></th>
@@ -333,9 +343,16 @@
         <?php } else { ?>
             <div class="row">
                 <div class="col-md-12">
-                    <div class="alert alert-success">
-                        <i class="fa fa-check-circle"></i> All payments are up to date! No outstanding balance.
-                    </div>
+                    <?php if (!empty($has_service_package_dues)) { ?>
+                        <div class="alert alert-info">
+                            <i class="fa fa-info-circle"></i> Accountancy payments are up to date. Service package fees shown above can be paid from
+                            <a href="<?= base_url('package/'); ?>" class="alert-link">My Package</a>.
+                        </div>
+                    <?php } else { ?>
+                        <div class="alert alert-success">
+                            <i class="fa fa-check-circle"></i> All payments are up to date! No outstanding balance.
+                        </div>
+                    <?php } ?>
                     <a href="<?= base_url('reports/'); ?>" class="btn btn-primary">Back to Reports</a>
                 </div>
             </div>

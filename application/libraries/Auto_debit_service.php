@@ -30,12 +30,20 @@ class Auto_debit_service
         $today = date('Y-m-d');
 
         // 1. Process Due Monthly/Service Packages (service_packages table)
+        // Include: expired (renewal) OR unpaid/pending first bill (like Account Work auto-debit)
         $this->CI->db->select('id, user_id');
         $this->CI->db->from('service_packages');
-        $this->CI->db->where('expiry_date <=', $today);
-        $this->CI->db->where('expiry_date IS NOT NULL', NULL, FALSE);
-        $this->CI->db->where('expiry_date !=', '');
         $this->CI->db->where('request', 0); // Active, not pending deletion
+        $this->CI->db->group_start()
+            ->where('expiry_date <=', $today)
+            ->or_group_start()
+                ->where('(payment_status IS NULL OR payment_status = 0)', null, false)
+                ->group_start()
+                    ->where('auto_debit_status IS NULL', null, false)
+                    ->or_where('auto_debit_status !=', 'Confirmed')
+                ->group_end()
+            ->group_end()
+        ->group_end();
         $this->CI->db->order_by('expiry_date', 'ASC');
         $query_sp = $this->CI->db->get();
 
@@ -107,12 +115,21 @@ class Auto_debit_service
         $processed = 0;
         $success = 0;
 
-        // 1. Pending Monthly Service Packages for user
+        // 1. Pending Service Packages for user (expired renewals OR unpaid first bill)
         $this->CI->db->select('id');
         $this->CI->db->from('service_packages');
         $this->CI->db->where('user_id', $user_id);
-        $this->CI->db->where('expiry_date <=', $today);
         $this->CI->db->where('request', 0);
+        $this->CI->db->group_start()
+            ->where('expiry_date <=', $today)
+            ->or_group_start()
+                ->where('(payment_status IS NULL OR payment_status = 0)', null, false)
+                ->group_start()
+                    ->where('auto_debit_status IS NULL', null, false)
+                    ->or_where('auto_debit_status !=', 'Confirmed')
+                ->group_end()
+            ->group_end()
+        ->group_end();
         $this->CI->db->order_by('expiry_date', 'ASC');
         $query_sp = $this->CI->db->get();
         if ($query_sp && $query_sp->num_rows() > 0) {
@@ -171,10 +188,16 @@ class Auto_debit_service
         $today   = date('Y-m-d');
         $datetime = date('Y-m-d H:i:s');
 
-        // Check if package is due
+        // Renewal when expired; first bill when still unpaid/pending (same as Account Work auto-debit)
         $exp = !empty($pkg['expiry_date']) ? strtotime($pkg['expiry_date']) : 0;
-        if (!$exp || $exp > strtotime($today)) {
-            return array('status' => false, 'message' => 'Package is not due for renewal.');
+        $is_renewal = ($exp && $exp <= strtotime($today));
+        $status = (string)($pkg['auto_debit_status'] ?? '');
+        $is_initial_unpaid = !$is_renewal
+            && ((int)($pkg['payment_status'] ?? 0) === 0)
+            && ($status === '' || $status === 'Pending' || strcasecmp($status, 'Confirmed') !== 0);
+
+        if (!$is_renewal && !$is_initial_unpaid) {
+            return array('status' => false, 'message' => 'Package is not due for debit.');
         }
 
         $bill_amount = (float)($pkg['bill_amount'] ?? 0);
@@ -210,11 +233,25 @@ class Auto_debit_service
             $total_base_rate += $rate;
         }
 
-        $total_gst = $gst_enabled ? round(($bill_amount * 18) / 100, 2) : 0;
-        $total_required_amount = round($bill_amount + $total_gst, 2);
+        // bill_amount is already GST-inclusive when GST is enabled (see Package::savepackage)
+        $total_gst = 0;
+        if ($gst_enabled && $total_base_rate > 0) {
+            $total_gst = round(($total_base_rate * 18) / 100, 2);
+        }
+        $total_required_amount = ($bill_amount > 0)
+            ? round($bill_amount, 2)
+            : round($total_base_rate + $total_gst, 2);
+        if ($gst_enabled && $bill_amount > 0 && $total_base_rate > 0) {
+            $total_gst = max(0, round($bill_amount - $total_base_rate, 2));
+        }
 
-        // Calculate billing period identifier for duplicate protection
-        $billing_period = date('Ym', strtotime($pkg['expiry_date']));
+        // Billing period: first bill uses purchase month; renewal uses expiry month
+        if ($is_renewal) {
+            $billing_period = date('Ym', strtotime($pkg['expiry_date']));
+        } else {
+            $period_base = !empty($pkg['purchase_date']) ? $pkg['purchase_date'] : $today;
+            $billing_period = 'P' . date('Ym', strtotime($period_base));
+        }
 
         // Check idempotency: Ensure this specific billing period for this service package hasn't already been charged
         $dup_check = $this->CI->db
@@ -228,15 +265,17 @@ class Auto_debit_service
             ->where_in('service_id', $s_ids)
             ->get();
         if ($dup_check && $dup_check->num_rows() > 0) {
-            // Already charged for this period, update expiry date forward to prevent stuck loop
-            $new_expiry = $this->calculate_next_billing_date($pkg['expiry_date'], $package_type);
-            $this->CI->db->update('service_packages', [
+            // Already charged for this period — mark confirmed; only advance expiry on renewal
+            $update_dup = [
                 'payment_status'    => 1,
                 'auto_debit_status' => 'Confirmed',
-                'purchase_date'     => $today,
-                'expiry_date'       => $new_expiry,
                 'updated_on'        => $datetime
-            ], ['id' => $package_id]);
+            ];
+            if ($is_renewal) {
+                $update_dup['purchase_date'] = $today;
+                $update_dup['expiry_date'] = $this->calculate_next_billing_date($pkg['expiry_date'], $package_type);
+            }
+            $this->CI->db->update('service_packages', $update_dup, ['id' => $package_id]);
             log_message('info', "[Auto_debit_service] Duplicate charge prevented for Service Package ID: {$package_id}, period: {$billing_period}");
             return array('status' => true, 'message' => 'Billing period already processed.');
         }
@@ -279,8 +318,8 @@ class Auto_debit_service
         if ($wallet_deduction > 0 && $credit_deduction > 0) {
             // SPLIT PAYMENT: Create purchase records for both components
             foreach ($services as $svc) {
-                $svc_ratio = ($total_base_rate > 0) ? ($service_rates[$svc['id']] / $total_base_rate) : (1 / count($services));
-                $svc_base_amt = round($bill_amount * $svc_ratio, 2);
+                $svc_base_amt = isset($service_rates[$svc['id']]) ? round((float)$service_rates[$svc['id']], 2) : 0;
+                $svc_ratio = ($total_base_rate > 0) ? ($svc_base_amt / $total_base_rate) : (1 / max(1, count($services)));
                 $svc_gst_amt  = $gst_enabled ? round($total_gst * $svc_ratio, 2) : 0;
                 $svc_total_amt = round($svc_base_amt + $svc_gst_amt, 2);
 
@@ -339,8 +378,8 @@ class Auto_debit_service
             // FULL WALLET OR FULL CREDIT LIMIT
             $insert_type = ($credit_deduction > 0) ? 'Credit limit' : $package_type;
             foreach ($services as $svc) {
-                $svc_ratio = ($total_base_rate > 0) ? ($service_rates[$svc['id']] / $total_base_rate) : (1 / count($services));
-                $svc_base_amt = round($bill_amount * $svc_ratio, 2);
+                $svc_base_amt = isset($service_rates[$svc['id']]) ? round((float)$service_rates[$svc['id']], 2) : 0;
+                $svc_ratio = ($total_base_rate > 0) ? ($svc_base_amt / $total_base_rate) : (1 / max(1, count($services)));
                 $svc_gst_amt  = $gst_enabled ? round($total_gst * $svc_ratio, 2) : 0;
                 $svc_total_amt = round($svc_base_amt + $svc_gst_amt, 2);
 
@@ -365,21 +404,25 @@ class Auto_debit_service
             }
         }
 
-        // Calculate next expiry date
-        $new_expiry = $this->calculate_next_billing_date($pkg['expiry_date'], $package_type);
-
-        // Update service_packages status and next billing date
-        $this->CI->db->update('service_packages', [
+        // First bill keeps current expiry; renewal advances to next period
+        $pkg_update = [
             'payment_status'    => 1,
             'auto_debit_status' => 'Confirmed',
-            'purchase_date'     => $today,
-            'expiry_date'       => $new_expiry,
             'updated_on'        => $datetime
-        ], ['id' => $package_id]);
+        ];
+        $new_expiry = $pkg['expiry_date'] ?? null;
+        if ($is_renewal) {
+            $new_expiry = $this->calculate_next_billing_date($pkg['expiry_date'], $package_type);
+            $pkg_update['purchase_date'] = $today;
+            $pkg_update['expiry_date'] = $new_expiry;
+        }
+
+        $this->CI->db->update('service_packages', $pkg_update, ['id' => $package_id]);
 
         // Create Invoice
         $firm_info = $this->CI->customer->getfirms(['t1.id' => $firm_id], 'single');
         $svc_names = array_column($services, 'name');
+        $invoice_label = $is_renewal ? ' (Auto-Debit Renewal)' : ' (Auto-Debit)';
         try {
             $this->CI->invoice->create_custom_invoice([
                 'user_id'        => $user_id,
@@ -392,10 +435,10 @@ class Auto_debit_service
                 'firm_name'      => !empty($firm_info['name'])  ? $firm_info['name']  : '',
                 'firm_gstin'     => !empty($firm_info['gstin']) ? $firm_info['gstin'] : '',
                 'firm_pan'       => !empty($firm_info['pan'])   ? $firm_info['pan']   : '',
-                'service_name'   => implode(', ', $svc_names) . ' (Auto-Debit Renewal)',
+                'service_name'   => implode(', ', $svc_names) . $invoice_label,
                 'type'           => $package_type,
                 'period_value'   => $billing_period,
-                'subtotal'       => round($bill_amount, 2),
+                'subtotal'       => round($total_base_rate, 2),
                 'gst_rate'       => $gst_enabled ? 18.0 : 0.0,
                 'gst_amount'     => round($total_gst, 2),
                 'total_amount'   => $total_required_amount,
@@ -411,7 +454,7 @@ class Auto_debit_service
             return array('status' => false, 'message' => 'Transaction failed.');
         }
 
-        log_message('info', "[Auto_debit_service] SUCCESS auto-debit for Service Package ID: {$package_id}. Wallet: ₹{$wallet_deduction}, Credit: ₹{$credit_deduction}. Next expiry: {$new_expiry}");
+        log_message('info', "[Auto_debit_service] SUCCESS auto-debit for Service Package ID: {$package_id}. Mode: " . ($is_renewal ? 'renewal' : 'initial') . ". Wallet: ₹{$wallet_deduction}, Credit: ₹{$credit_deduction}. Expiry: {$new_expiry}");
         return array('status' => true, 'message' => 'Auto-debit successful.', 'next_expiry' => $new_expiry);
     }
 

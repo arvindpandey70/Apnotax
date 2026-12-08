@@ -154,7 +154,13 @@ function payment_state($pkg)
                                         <div class="mb-1"><span class="badge bg-light text-dark border" style="font-weight: 500;"><?= htmlspecialchars($svc['name']) ?></span></div>
                                     </td>
                                     <td>
-                                        <?= htmlspecialchars($pkg['year'] ?? '') ?>
+                                        <?php
+                                        $year_display = (string)($pkg['year'] ?? '');
+                                        if (strlen($year_display) === 8 && ctype_digit($year_display)) {
+                                            $year_display = substr($year_display, 0, 4) . '-' . substr($year_display, 4, 4);
+                                        }
+                                        echo htmlspecialchars($year_display);
+                                        ?>
                                     </td>
                                     <td>
                                         <?= pkg_type_badge_inline($pkg_type) ?>
@@ -203,7 +209,13 @@ function payment_state($pkg)
                                         <span class="text-muted">—</span>
                                     </td>
                                     <td>
-                                        <?= htmlspecialchars($pkg['year'] ?? '') ?>
+                                        <?php
+                                        $year_display = (string)($pkg['year'] ?? '');
+                                        if (strlen($year_display) === 8 && ctype_digit($year_display)) {
+                                            $year_display = substr($year_display, 0, 4) . '-' . substr($year_display, 4, 4);
+                                        }
+                                        echo htmlspecialchars($year_display);
+                                        ?>
                                     </td>
                                     <td>
                                         <?= pkg_type_badge_inline($pkg_type) ?>

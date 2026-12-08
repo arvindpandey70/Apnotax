@@ -105,6 +105,10 @@ class Package extends CI_Controller
         $year    = $this->session->year;
         $firm_id = $this->session->firm;
 
+        // Clear unpaid/pending service-package auto-debits (first bill + renewals)
+        $this->load->library('auto_debit_service');
+        $this->auto_debit_service->process_user_pending_auto_debits($user['id']);
+
         // Old-style accountancy package (service_id=1)
         $acctpkg = $this->db->get_where('customer_packages', ['user_id' => $user['id'], 'firm_id' => $firm_id, 'year' => $year, 'status' => 1]);
         $data['package'] = ($acctpkg->num_rows() > 0) ? $acctpkg->unbuffered_row('array') : null;
@@ -411,15 +415,24 @@ class Package extends CI_Controller
             return;
         }
 
-        // Immediately attempt auto-debit for any past/due periods using Wallet / Credit Limit
+        // Auto-debit first bill immediately (wallet / credit), same as Account Work
         $this->load->library('auto_debit_service');
+        $debit_msg = '';
+        if (!empty($result['package_id'])) {
+            $debit_res = $this->auto_debit_service->attempt_service_package_auto_debit((int)$result['package_id']);
+            if (!empty($debit_res['status'])) {
+                $debit_msg = ' Auto-debit successful.';
+            } elseif (!empty($debit_res['message'])) {
+                $debit_msg = ' ' . $debit_res['message'];
+            }
+        }
         $this->auto_debit_service->process_user_pending_auto_debits($user['id']);
 
         $this->session->set_flashdata(
             'msg',
             $result['message'] . ' | ₹' . number_format($total, 2) .
                 ' billed for package ending on ' .
-                date('d-m-Y', strtotime($expiry_date)) . '.'
+                date('d-m-Y', strtotime($expiry_date)) . '.' . $debit_msg
         );
 
         redirect($_SERVER['HTTP_REFERER']);
@@ -497,14 +510,17 @@ class Package extends CI_Controller
             $total_base_rate += $rate;
         }
 
-        // Calculate GST amounts if enabled - bill_amount is base rate, GST is added on top
+        // bill_amount is already GST-inclusive when GST is enabled (see savepackage)
         $total_gst = 0;
         if ($gst_enabled && $total_base_rate > 0) {
-            // GST is 18% of the base rate
-            $total_gst = round(($bill_amount * 18) / 100, 2);
+            $total_gst = round(($total_base_rate * 18) / 100, 2);
         }
-
-        $total_required_amount = $bill_amount + $total_gst;
+        $total_required_amount = ($bill_amount > 0)
+            ? round($bill_amount, 2)
+            : round($total_base_rate + $total_gst, 2);
+        if ($gst_enabled && $bill_amount > 0 && $total_base_rate > 0) {
+            $total_gst = max(0, round($bill_amount - $total_base_rate, 2));
+        }
         $wallet_balance = $this->wallet->getwalletbalance($user['id']);
         $credit_balance = $this->wallet->get_available_credit($user['id']);
 

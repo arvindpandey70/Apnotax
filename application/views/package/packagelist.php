@@ -27,8 +27,18 @@ function payment_state($pkg)
 {
     $expiry  = !empty($pkg['expiry_date']) ? strtotime($pkg['expiry_date']) : 0;
     $expired = $expiry && $expiry <= time();
-    if ($expired) return ['label' => 'Expired – Renew',  'cls' => 'state-overdue', 'icon' => 'fe fe-alert-circle'];
-    return                ['label' => 'Active',            'cls' => 'state-active',  'icon' => 'fe fe-check-circle'];
+    $unpaid  = empty($pkg['payment_status']) || (int)$pkg['payment_status'] === 0
+        || (($pkg['auto_debit_status'] ?? '') === 'Pending');
+    if ($unpaid && $expired) {
+        return ['label' => 'Expired – Renew', 'cls' => 'state-overdue', 'icon' => 'fe fe-alert-circle'];
+    }
+    if ($unpaid) {
+        return ['label' => 'Unpaid', 'cls' => 'state-overdue', 'icon' => 'fe fe-alert-circle'];
+    }
+    if ($expired) {
+        return ['label' => 'Expired – Renew', 'cls' => 'state-overdue', 'icon' => 'fe fe-alert-circle'];
+    }
+    return ['label' => 'Active', 'cls' => 'state-active', 'icon' => 'fe fe-check-circle'];
 }
 ?>
 <style>
@@ -141,7 +151,10 @@ function payment_state($pkg)
                                 $pkg_type   = !empty($pkg['package_type']) ? $pkg['package_type'] : 'Yearly';
                                 $meta       = pkg_type_meta($pkg_type);
                                 $state      = payment_state($pkg);
-                                $is_expired = $state['cls'] === 'state-overdue';
+                                $is_expired = !empty($pkg['expiry_date']) && strtotime($pkg['expiry_date']) <= time();
+                                $is_unpaid  = empty($pkg['payment_status']) || (int)$pkg['payment_status'] === 0
+                                    || (($pkg['auto_debit_status'] ?? '') === 'Pending');
+                                $can_pay    = $is_unpaid || $is_expired;
 
                                 if (!empty($pkg_services)): 
                                     foreach ($pkg_services as $svc):
@@ -181,7 +194,7 @@ function payment_state($pkg)
                                         </span>
                                     </td>
                                     <td class="text-end">
-                                        <?php if ($is_expired) : ?>
+                                        <?php if ($can_pay) : ?>
                                             <button class="btn btn-danger btn-sm pay-bill-btn"
                                                 data-pkg-id="<?= $pkg['id'] ?>"
                                                 data-amount="<?= $pkg['bill_amount'] ?>">
@@ -236,7 +249,7 @@ function payment_state($pkg)
                                         </span>
                                     </td>
                                     <td class="text-end">
-                                        <?php if ($is_expired) : ?>
+                                        <?php if ($can_pay) : ?>
                                             <button class="btn btn-danger btn-sm pay-bill-btn"
                                                 data-pkg-id="<?= $pkg['id'] ?>"
                                                 data-amount="<?= $pkg['bill_amount'] ?>">

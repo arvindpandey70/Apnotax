@@ -60,18 +60,15 @@ class Auto_debit_service
             }
         }
 
-        // 2. Process Due Monthly Account Work Packages (customer_packages table)
+        // 2. Unpaid Monthly Account Work packages (expired renewals OR unpaid first bills)
         $this->CI->db->select('id, user_id');
         $this->CI->db->from('customer_packages');
         $this->CI->db->where('status', 1);
         $this->CI->db->where('package_type', 'Monthly');
-        $this->CI->db->where('expiry_date <=', $today);
-        $this->CI->db->where('expiry_date IS NOT NULL', NULL, FALSE);
-        $this->CI->db->where('expiry_date !=', '');
         $this->CI->db->where('request', 0);
         $this->CI->db->where("(payment_status IS NULL OR payment_status = 0)", NULL, FALSE);
-        $this->CI->db->where("(auto_debit_status IS NULL OR auto_debit_status != 'Confirmed')", NULL, FALSE);
-        $this->CI->db->order_by('expiry_date', 'ASC');
+        $this->CI->db->order_by('purchase_date', 'ASC');
+        $this->CI->db->order_by('id', 'ASC');
         $query_cp = $this->CI->db->get();
 
         if ($query_cp && $query_cp->num_rows() > 0) {
@@ -140,17 +137,16 @@ class Auto_debit_service
             }
         }
 
-        // 2. Pending Monthly Customer Packages for user
+        // 2. Unpaid Monthly Customer Packages for user (expired OR unpaid first bill)
         $this->CI->db->select('id');
         $this->CI->db->from('customer_packages');
         $this->CI->db->where('user_id', $user_id);
         $this->CI->db->where('status', 1);
         $this->CI->db->where('package_type', 'Monthly');
-        $this->CI->db->where('expiry_date <=', $today);
         $this->CI->db->where('request', 0);
         $this->CI->db->where("(payment_status IS NULL OR payment_status = 0)", NULL, FALSE);
-        $this->CI->db->where("(auto_debit_status IS NULL OR auto_debit_status != 'Confirmed')", NULL, FALSE);
-        $this->CI->db->order_by('expiry_date', 'ASC');
+        $this->CI->db->order_by('purchase_date', 'ASC');
+        $this->CI->db->order_by('id', 'ASC');
         $query_cp = $this->CI->db->get();
         if ($query_cp && $query_cp->num_rows() > 0) {
             foreach ($query_cp->result_array() as $cp) {
@@ -493,9 +489,15 @@ class Auto_debit_service
             return array('status' => true, 'message' => 'Already paid.');
         }
 
-        // Check if package is due
+        // Renewal when expired; first bill when still unpaid (pay anytime / credit available)
         $exp = !empty($pkg['expiry_date']) ? strtotime($pkg['expiry_date']) : 0;
-        if (!$exp || $exp > strtotime($today)) {
+        $is_renewal = ($exp && $exp <= strtotime($today));
+        $status = (string)($pkg['auto_debit_status'] ?? '');
+        $is_initial_unpaid = !$is_renewal
+            && ((int)($pkg['payment_status'] ?? 0) === 0)
+            && ($status === '' || $status === 'Pending' || strcasecmp($status, 'Confirmed') !== 0);
+
+        if (!$is_renewal && !$is_initial_unpaid) {
             return array('status' => false, 'message' => 'Package is not due.');
         }
 
@@ -519,7 +521,12 @@ class Auto_debit_service
         $m_gst_amount = $gst_enabled ? round(($m_rate * 18) / 100, 2) : 0;
         $m_total_amount = round($m_rate + $m_gst_amount, 2);
 
-        $billing_period = date('Ym', strtotime($pkg['expiry_date']));
+        if ($is_renewal && !empty($pkg['expiry_date'])) {
+            $billing_period = date('Ym', strtotime($pkg['expiry_date']));
+        } else {
+            $period_base = !empty($pkg['purchase_date']) ? $pkg['purchase_date'] : $today;
+            $billing_period = 'P' . date('Ym', strtotime($period_base));
+        }
 
         // Check idempotency: Ensure this specific billing period for Account Work hasn't been charged yet
         $dup_check = $this->CI->db->select('id, amount')->get_where('purchases', [

@@ -2418,6 +2418,248 @@ class Reports extends CI_Controller
         $this->template->load('reports', 'payment', $data);
     }
 
+    /**
+     * Month-wise Other Fee list (opened from Accounting Pay → Other Fee click).
+     * Shows paid charges + upcoming Monthly/Quarterly/Yearly package auto-debits.
+     */
+    public function otherfeepayment()
+    {
+        $data = ['title' => 'Other Fee Payment'];
+        $data['breadcrumb'] = array('reports/payment' => 'Payment', 'active' => 'Other Fee');
+        $data['alertify'] = true;
+
+        $user = getuser();
+        $year = $this->session->year;
+        $firm_id = $this->session->firm;
+        $user_id = $user['id'];
+
+        if (empty($year) || empty($firm_id)) {
+            $this->session->set_flashdata('err_msg', 'Please select Year and Firm!');
+            redirect('home/');
+            return;
+        }
+
+        $customer = $this->customer->getcustomers(['t1.user_id' => $user_id], 'single');
+        $gst_enabled = !empty($customer) && !empty($customer['gst_enabled']) && $customer['gst_enabled'] == 1;
+        $gst_rate = $gst_enabled ? 18.0 : 0.0;
+
+        $this->load->library('auto_debit_service');
+        $this->auto_debit_service->process_user_pending_auto_debits($user_id);
+
+        $years_data = getyearmonthvalues($year);
+        $fy_start = $years_data['year1'] . '-04-01';
+        $fy_end   = $years_data['year2'] . '-03-31';
+        $today_ymd = date('Y-m-d');
+
+        $purchases_where = array(
+            't1.user_id' => $user_id,
+            't1.firm_id' => $firm_id,
+            't1.date>='  => $fy_start,
+            't1.date<='  => $fy_end,
+        );
+        $other_purchases_db = $this->service->getpurchases($purchases_where);
+
+        $rows_by_key = array(); // ym|service|type
+        $add_row = function ($ym, $service, $pkg_type, $amount, $due_date, $status, $paid_date = '', $is_schedule = false) use (&$rows_by_key, $gst_enabled, $gst_rate) {
+            $amount = round((float)$amount, 2);
+            if ($amount <= 0 || $ym === '') {
+                return;
+            }
+            $key = $ym . '|' . strtolower(trim($service)) . '|' . strtolower(trim((string)$pkg_type)) . '|' . ($is_schedule ? 'S' : 'P');
+            $gst = ($gst_enabled && $amount > 0) ? round(($amount * $gst_rate) / 100, 2) : 0;
+            // If amount looks GST-inclusive already (schedule from bill_amount), don't double GST for schedule rows marked inclusive
+            $total = round($amount + $gst, 2);
+            $m_ts = strtotime($ym . '-01');
+            $rows_by_key[$key] = array(
+                'ym'           => $ym,
+                'date'         => $ym . '-01',
+                'month'        => $m_ts ? date('F-Y', $m_ts) : $ym,
+                'service'      => $service,
+                'package_type' => $pkg_type ?: '--',
+                'amount'       => $amount,
+                'gst'          => $gst,
+                'total'        => $total,
+                'due_date'     => $due_date,
+                'paid_date'    => $paid_date,
+                'status'       => $status,
+                'is_schedule'  => $is_schedule,
+            );
+        };
+
+        $purchases_for_synth = array();
+        if (!empty($other_purchases_db)) {
+            foreach ($other_purchases_db as $p) {
+                if ((string)($p['service_id'] ?? '') === '1') {
+                    continue;
+                }
+                $purchases_for_synth[] = $p;
+                $ym = !empty($p['date']) ? date('Y-m', strtotime($p['date'])) : '';
+                $amt = (!empty($p['subtotal']) && (float)$p['subtotal'] > 0)
+                    ? (float)$p['subtotal']
+                    : (float)($p['amount'] ?? 0);
+                $svc = !empty($p['service']) ? $p['service'] : ('Service #' . ($p['service_id'] ?? ''));
+                $pkg_type = !empty($p['type']) ? $p['type'] : '';
+                if (stripos((string)$pkg_type, 'credit') !== false) {
+                    $pkg_type = '';
+                }
+                $due = !empty($p['date']) ? date('d-m-Y', strtotime($p['date'])) : '--';
+                $add_row($ym, $svc, $pkg_type, $amt, $due, 'Paid', $due, false);
+            }
+        }
+
+        $service_pkg_entries = $this->synthesize_service_package_purchases($user_id, $firm_id, $year, $purchases_for_synth);
+        if (!empty($service_pkg_entries)) {
+            foreach ($service_pkg_entries as $entry) {
+                $ym = !empty($entry['date']) ? date('Y-m', strtotime($entry['date'])) : '';
+                $svc = !empty($entry['service']) ? $entry['service'] : 'Service';
+                $amt = (float)($entry['amount'] ?? 0);
+                $due = !empty($entry['date']) ? date('d-m-Y', strtotime($entry['date'])) : '--';
+                $add_row($ym, $svc, '', $amt, $due, 'Pending', '', false);
+            }
+        }
+
+        // Enrich with service packages: type + next due schedule months
+        $service_packages = $this->customer->getservicepackage(array(
+            't1.user_id' => $user_id,
+            't1.firm_id' => $firm_id,
+            't1.year'    => $year,
+            't1.request' => 0,
+        ));
+
+        if (!empty($service_packages)) {
+            foreach ($service_packages as $sp) {
+                $pkg_type = !empty($sp['package_type']) ? $sp['package_type'] : 'Yearly';
+                $purchase = !empty($sp['purchase_date']) ? date('Y-m-d', strtotime($sp['purchase_date'])) : '';
+                $expiry = !empty($sp['expiry_date']) ? date('Y-m-d', strtotime($sp['expiry_date'])) : '';
+                $bill_amt = round((float)($sp['bill_amount'] ?? 0), 2);
+                $base_amt = $bill_amt;
+                if ($gst_enabled && $bill_amt > 0) {
+                    $base_amt = round($bill_amt / (1 + ($gst_rate / 100)), 2);
+                }
+
+                $svc_names = array();
+                if (!empty($sp['services']) && is_array($sp['services'])) {
+                    foreach ($sp['services'] as $svc) {
+                        if (!empty($svc['name'])) {
+                            $svc_names[] = $svc['name'];
+                        }
+                    }
+                }
+                $services_label = !empty($svc_names) ? implode(', ', $svc_names) : ('Package #' . (int)$sp['id']);
+
+                $paid_ok = ((int)($sp['payment_status'] ?? 0) === 1)
+                    || (strcasecmp((string)($sp['auto_debit_status'] ?? ''), 'Confirmed') === 0);
+
+                // Tag purchase-month rows with package type / paid status
+                if ($purchase !== '') {
+                    $p_ym = date('Y-m', strtotime($purchase));
+                    $matched = false;
+                    foreach ($rows_by_key as $k => &$row_ref) {
+                        if ($row_ref['ym'] !== $p_ym || !empty($row_ref['is_schedule'])) {
+                            continue;
+                        }
+                        if ($services_label !== '' && stripos($row_ref['service'], explode(',', $services_label)[0]) === false
+                            && stripos($services_label, $row_ref['service']) === false) {
+                            // still allow update when single service package in that month
+                        }
+                        $row_ref['package_type'] = $pkg_type;
+                        if ($paid_ok) {
+                            $row_ref['status'] = 'Paid';
+                        }
+                        if ($expiry !== '') {
+                            $row_ref['due_date'] = date('d-m-Y', strtotime($expiry));
+                            $row_ref['next_due'] = date('d-m-Y', strtotime($expiry));
+                        }
+                        $matched = true;
+                    }
+                    unset($row_ref);
+
+                    if (!$matched && $base_amt > 0) {
+                        $status = $paid_ok ? 'Paid' : 'Pending';
+                        $due = $expiry !== '' ? date('d-m-Y', strtotime($expiry)) : date('d-m-Y', strtotime($purchase));
+                        $paid_d = ($paid_ok && $purchase !== '') ? date('d-m-Y', strtotime($purchase)) : '';
+                        $add_row($p_ym, $services_label, $pkg_type, $base_amt, $due, $status, $paid_d, false);
+                    }
+                }
+
+                // Upcoming / due renewal month from expiry
+                if ($paid_ok && $expiry !== '' && $base_amt > 0) {
+                    $exp_ts = strtotime($expiry);
+                    $exp_ym = date('Y-m', $exp_ts);
+                    $horizon = strtotime('+12 months', strtotime($today_ymd));
+                    $fy_start_ts = strtotime($fy_start);
+                    if ($exp_ts >= $fy_start_ts && $exp_ts <= $horizon) {
+                        $is_past = ($exp_ts <= strtotime($today_ymd));
+                        $status = $is_past ? 'Due' : 'Scheduled';
+                        $add_row($exp_ym, $services_label, $pkg_type, $base_amt, date('d-m-Y', $exp_ts), $status, '', true);
+                    }
+                } elseif (!$paid_ok && $purchase !== '' && $base_amt > 0) {
+                    // ensure pending first bill is listed
+                    $p_ym = date('Y-m', strtotime($purchase));
+                    $due = $expiry !== '' ? date('d-m-Y', strtotime($expiry)) : date('d-m-Y', strtotime($purchase));
+                    $add_row($p_ym, $services_label, $pkg_type, $base_amt, $due, 'Pending', '', false);
+                }
+            }
+        }
+
+        $other_fee_months = array_values($rows_by_key);
+        usort($other_fee_months, function ($a, $b) {
+            $c = strcmp($a['ym'] ?? '', $b['ym'] ?? '');
+            if ($c !== 0) {
+                return $c;
+            }
+            return strcmp($a['service'] ?? '', $b['service'] ?? '');
+        });
+
+        // Fill empty FY months so list is complete Apr–Mar
+        $month_map = array();
+        foreach ($other_fee_months as $r) {
+            $month_map[$r['ym']] = true;
+        }
+        $full_list = $other_fee_months;
+        for ($i = 0; $i < 12; $i++) {
+            $ts = strtotime($fy_start . " +$i month");
+            $ym = date('Y-m', $ts);
+            if (!isset($month_map[$ym])) {
+                $full_list[] = array(
+                    'ym'           => $ym,
+                    'date'         => $ym . '-01',
+                    'month'        => date('F-Y', $ts),
+                    'service'      => '--',
+                    'package_type' => '--',
+                    'amount'       => 0,
+                    'gst'          => 0,
+                    'total'        => 0,
+                    'due_date'     => '--',
+                    'paid_date'    => '',
+                    'status'       => 'None',
+                    'is_schedule'  => false,
+                );
+            }
+        }
+        usort($full_list, function ($a, $b) {
+            $c = strcmp($a['ym'] ?? '', $b['ym'] ?? '');
+            if ($c !== 0) {
+                return $c;
+            }
+            // Real rows before empty placeholders
+            $ae = (($a['status'] ?? '') === 'None') ? 1 : 0;
+            $be = (($b['status'] ?? '') === 'None') ? 1 : 0;
+            if ($ae !== $be) {
+                return $ae - $be;
+            }
+            return strcmp($a['service'] ?? '', $b['service'] ?? '');
+        });
+
+        $data['other_fee_months'] = $full_list;
+        $data['gst_enabled'] = $gst_enabled;
+        $data['gst_rate'] = $gst_rate;
+        $data['year'] = $year;
+        $data['firm_id'] = $firm_id;
+
+        $this->template->load('reports', 'otherfeepayment', $data);
+    }
+
     public function processpayment()
     {
         if ($this->input->post('makepayment') !== NULL) {

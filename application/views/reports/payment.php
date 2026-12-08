@@ -45,7 +45,11 @@
                                 <th>Month</th>
                                 <th class="cell-right">Outstanding</th>
                                 <th class="cell-right">Accounts Fee</th>
-                                <th class="cell-right">Other Fee</th>
+                                <th class="cell-right">
+                                    <a href="<?= base_url('reports/otherfeepayment/'); ?>" class="text-decoration-none" title="View month-wise Other Fee">
+                                        Other Fee <i class="fa fa-external-link small"></i>
+                                    </a>
+                                </th>
                                 <th class="cell-right">Subtotal</th>
                                 <th class="cell-right">GST</th>
                                 <th class="cell-right">Total</th>
@@ -107,9 +111,12 @@
                                     <td class="cell-right"><?= (!empty($month['acc_fees']) && (float)$month['acc_fees'] > 0) ? $this->amount->toDecimal($month['acc_fees'], false) : '--'; ?></td>
                                     <td class="cell-right">
                                         <?php if ($display_other > 0) { ?>
-                                            <span class="text-primary"><?= $this->amount->toDecimal($display_other, false); ?></span>
+                                            <a href="<?= base_url('reports/otherfeepayment/'); ?>" class="text-primary fw-semibold text-decoration-none" title="View Other Fee details">
+                                                <?= $this->amount->toDecimal($display_other, false); ?>
+                                                <i class="fa fa-external-link small"></i>
+                                            </a>
                                         <?php } else { ?>
-                                            --
+                                            <a href="<?= base_url('reports/otherfeepayment/'); ?>" class="text-muted text-decoration-none" title="View Other Fee details">--</a>
                                         <?php } ?>
                                     </td>
                                     <td class="cell-right"><?= $this->amount->toDecimal($row_fee, false); ?></td>
@@ -362,6 +369,7 @@
             <div class="col-md-12">
                 <div class="alert alert-info">
                     <i class="fa fa-info-circle"></i> No payment records found.
+                    <a href="<?= base_url('reports/otherfeepayment/'); ?>" class="alert-link">View Other Fee</a>
                 </div>
                 <a href="<?= base_url('reports/'); ?>" class="btn btn-primary">Back to Reports</a>
             </div>

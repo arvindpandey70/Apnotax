@@ -269,16 +269,16 @@ class Auto_debit_service
         // Only treat as already paid when existing purchases actually cover the required amount
         if ($dup_paid + 0.009 >= $total_required_amount) {
             // Already charged for this period — mark confirmed; only advance expiry on renewal
-            $update_dup = [
-                'payment_status'    => 1,
-                'auto_debit_status' => 'Confirmed',
-                'updated_on'        => $datetime
-            ];
+            $extra_dup = [];
             if ($is_renewal) {
-                $update_dup['purchase_date'] = $today;
-                $update_dup['expiry_date'] = $this->calculate_next_billing_date($pkg['expiry_date'], $package_type);
+                $extra_dup['purchase_date'] = $today;
+                $extra_dup['expiry_date'] = $this->calculate_next_billing_date($pkg['expiry_date'], $package_type);
             }
-            $this->CI->db->update('service_packages', $update_dup, ['id' => $package_id]);
+            $this->CI->db->update(
+                'service_packages',
+                $this->package_status_update('service_packages', 1, 'Confirmed', $extra_dup),
+                ['id' => $package_id]
+            );
             log_message('info', "[Auto_debit_service] Duplicate charge prevented for Service Package ID: {$package_id}, period: {$billing_period}");
             return array('status' => true, 'message' => 'Billing period already processed.');
         }
@@ -307,15 +307,18 @@ class Auto_debit_service
             $is_success = true;
         } else {
             // Priority 4: Insufficient Funds -> Mark PENDING
-            $this->CI->db->update('service_packages', [
-                'auto_debit_status' => 'Pending',
-                'updated_on'        => $datetime
-            ], ['id' => $package_id]);
+            $this->CI->db->update(
+                'service_packages',
+                $this->package_status_update('service_packages', (int)($pkg['payment_status'] ?? 0), 'Pending'),
+                ['id' => $package_id]
+            );
             log_message('info', "[Auto_debit_service] Insufficient funds for Service Package ID: {$package_id}. Wallet: ₹{$wallet_balance}, Credit: ₹{$credit_balance}, Required: ₹{$total_required_amount}. Marked PENDING.");
             return array('status' => false, 'message' => 'Insufficient funds. Marked PENDING.');
         }
 
-        // Execute Transaction Safely
+        $year_db = $this->normalize_year_value($year);
+
+        // Execute Transaction Safely (payment only; invoice is outside so it can't roll back payment)
         $this->CI->db->trans_start();
 
         if ($wallet_deduction > 0 && $credit_deduction > 0) {
@@ -324,7 +327,6 @@ class Auto_debit_service
                 $svc_base_amt = isset($service_rates[$svc['id']]) ? round((float)$service_rates[$svc['id']], 2) : 0;
                 $svc_ratio = ($total_base_rate > 0) ? ($svc_base_amt / $total_base_rate) : (1 / max(1, count($services)));
                 $svc_gst_amt  = $gst_enabled ? round($total_gst * $svc_ratio, 2) : 0;
-                $svc_total_amt = round($svc_base_amt + $svc_gst_amt, 2);
 
                 $wallet_ratio = $wallet_deduction / $total_required_amount;
                 $credit_ratio = $credit_deduction / $total_required_amount;
@@ -334,9 +336,9 @@ class Auto_debit_service
                 $w_gst = round($svc_gst_amt * $wallet_ratio, 2);
                 $w_amt = round($w_sub + $w_gst, 2);
 
-                $this->CI->db->insert('purchases', [
+                if (!$this->CI->db->insert('purchases', [
                     'date'         => $today,
-                    'year'         => $year,
+                    'year'         => $year_db,
                     'type'         => $package_type,
                     'period_value' => $billing_period,
                     'user_id'      => $user_id,
@@ -351,16 +353,21 @@ class Auto_debit_service
                     'status'       => 0,
                     'added_on'     => $datetime,
                     'updated_on'   => $datetime,
-                ]);
+                ])) {
+                    $this->CI->db->trans_rollback();
+                    $db_msg = $this->last_db_error_message();
+                    log_message('error', "[Auto_debit_service] Purchase insert failed (wallet split) for Service Package ID: {$package_id}. {$db_msg}");
+                    return array('status' => false, 'message' => 'Transaction failed.' . ($db_msg ? (' ' . $db_msg) : ''));
+                }
 
                 // 2. Credit limit purchase records
                 $c_sub = round($svc_base_amt * $credit_ratio, 2);
                 $c_gst = round($svc_gst_amt * $credit_ratio, 2);
                 $c_amt = round($c_sub + $c_gst, 2);
 
-                $this->CI->db->insert('purchases', [
+                if (!$this->CI->db->insert('purchases', [
                     'date'         => $today,
-                    'year'         => $year,
+                    'year'         => $year_db,
                     'type'         => 'Credit limit',
                     'period_value' => $billing_period,
                     'user_id'      => $user_id,
@@ -375,7 +382,12 @@ class Auto_debit_service
                     'status'       => 0,
                     'added_on'     => $datetime,
                     'updated_on'   => $datetime,
-                ]);
+                ])) {
+                    $this->CI->db->trans_rollback();
+                    $db_msg = $this->last_db_error_message();
+                    log_message('error', "[Auto_debit_service] Purchase insert failed (credit split) for Service Package ID: {$package_id}. {$db_msg}");
+                    return array('status' => false, 'message' => 'Transaction failed.' . ($db_msg ? (' ' . $db_msg) : ''));
+                }
             }
         } else {
             // FULL WALLET OR FULL CREDIT LIMIT
@@ -386,9 +398,9 @@ class Auto_debit_service
                 $svc_gst_amt  = $gst_enabled ? round($total_gst * $svc_ratio, 2) : 0;
                 $svc_total_amt = round($svc_base_amt + $svc_gst_amt, 2);
 
-                $this->CI->db->insert('purchases', [
+                if (!$this->CI->db->insert('purchases', [
                     'date'         => $today,
-                    'year'         => $year,
+                    'year'         => $year_db,
                     'type'         => $insert_type,
                     'period_value' => $billing_period,
                     'user_id'      => $user_id,
@@ -403,26 +415,44 @@ class Auto_debit_service
                     'status'       => 0,
                     'added_on'     => $datetime,
                     'updated_on'   => $datetime,
-                ]);
+                ])) {
+                    $this->CI->db->trans_rollback();
+                    $db_msg = $this->last_db_error_message();
+                    log_message('error', "[Auto_debit_service] Purchase insert failed for Service Package ID: {$package_id}. {$db_msg}");
+                    return array('status' => false, 'message' => 'Transaction failed.' . ($db_msg ? (' ' . $db_msg) : ''));
+                }
             }
         }
 
         // First bill keeps current expiry; renewal advances to next period
-        $pkg_update = [
-            'payment_status'    => 1,
-            'auto_debit_status' => 'Confirmed',
-            'updated_on'        => $datetime
-        ];
         $new_expiry = $pkg['expiry_date'] ?? null;
+        $extra_upd = [];
         if ($is_renewal) {
             $new_expiry = $this->calculate_next_billing_date($pkg['expiry_date'], $package_type);
-            $pkg_update['purchase_date'] = $today;
-            $pkg_update['expiry_date'] = $new_expiry;
+            $extra_upd['purchase_date'] = $today;
+            $extra_upd['expiry_date'] = $new_expiry;
         }
 
-        $this->CI->db->update('service_packages', $pkg_update, ['id' => $package_id]);
+        if (!$this->CI->db->update(
+            'service_packages',
+            $this->package_status_update('service_packages', 1, 'Confirmed', $extra_upd),
+            ['id' => $package_id]
+        )) {
+            $this->CI->db->trans_rollback();
+            $db_msg = $this->last_db_error_message();
+            log_message('error', "[Auto_debit_service] Package update failed for Service Package ID: {$package_id}. {$db_msg}");
+            return array('status' => false, 'message' => 'Transaction failed.' . ($db_msg ? (' ' . $db_msg) : ''));
+        }
 
-        // Create Invoice
+        $this->CI->db->trans_complete();
+
+        if ($this->CI->db->trans_status() === false) {
+            $db_msg = $this->last_db_error_message();
+            log_message('error', "[Auto_debit_service] Transaction failed for Service Package ID: {$package_id}. {$db_msg}");
+            return array('status' => false, 'message' => 'Transaction failed.' . ($db_msg ? (' ' . $db_msg) : ''));
+        }
+
+        // Invoice outside payment transaction — failure must not undo payment
         $firm_info = $this->CI->customer->getfirms(['t1.id' => $firm_id], 'single');
         $svc_names = array_column($services, 'name');
         $invoice_label = $is_renewal ? ' (Auto-Debit Renewal)' : ' (Auto-Debit)';
@@ -430,7 +460,7 @@ class Auto_debit_service
             $this->CI->invoice->create_custom_invoice([
                 'user_id'        => $user_id,
                 'firm_id'        => $firm_id,
-                'year'           => $year,
+                'year'           => $year_db,
                 'invoice_date'   => $today,
                 'billing_name'   => !empty($customer['name'])   ? $customer['name']   : '',
                 'billing_email'  => !empty($customer['email'])  ? $customer['email']  : '',
@@ -448,13 +478,6 @@ class Auto_debit_service
             ]);
         } catch (Exception $e) {
             log_message('error', '[Auto_debit_service] Invoice error: ' . $e->getMessage());
-        }
-
-        $this->CI->db->trans_complete();
-
-        if ($this->CI->db->trans_status() === false) {
-            log_message('error', "[Auto_debit_service] Transaction failed for Service Package ID: {$package_id}");
-            return array('status' => false, 'message' => 'Transaction failed.');
         }
 
         log_message('info', "[Auto_debit_service] SUCCESS auto-debit for Service Package ID: {$package_id}. Mode: " . ($is_renewal ? 'renewal' : 'initial') . ". Wallet: ₹{$wallet_deduction}, Credit: ₹{$credit_deduction}. Expiry: {$new_expiry}");
@@ -542,11 +565,11 @@ class Auto_debit_service
             }
         }
         if ($dup_paid + 0.009 >= $m_total_amount) {
-            $this->CI->db->update('customer_packages', [
-                'payment_status'    => 1,
-                'auto_debit_status' => 'Confirmed',
-                'updated_on'        => $datetime
-            ], ['id' => $package_id]);
+            $this->CI->db->update(
+                'customer_packages',
+                $this->package_status_update('customer_packages', 1, 'Confirmed'),
+                ['id' => $package_id]
+            );
             log_message('info', "[Auto_debit_service] Duplicate charge prevented for Customer Package ID: {$package_id}, period: {$billing_period}");
             return array('status' => true, 'message' => 'Billing period already processed.');
         }
@@ -570,17 +593,20 @@ class Auto_debit_service
             $credit_deduction = round($m_total_amount - $wallet_balance, 2);
         } else {
             // Priority 4: Insufficient Funds -> Mark PENDING
-            $this->CI->db->update('customer_packages', [
-                'auto_debit_status' => 'Pending',
-                'updated_on'        => $datetime
-            ], ['id' => $package_id]);
+            $this->CI->db->update(
+                'customer_packages',
+                $this->package_status_update('customer_packages', (int)($pkg['payment_status'] ?? 0), 'Pending'),
+                ['id' => $package_id]
+            );
             log_message('info', "[Auto_debit_service] Insufficient funds for Account Work Package ID: {$package_id}. Wallet: ₹{$wallet_balance}, Credit: ₹{$credit_balance}, Required: ₹{$m_total_amount}. Marked PENDING.");
             return array('status' => false, 'message' => 'Insufficient funds. Marked PENDING.');
         }
 
+        $year_db = $this->normalize_year_value($year);
         $this->CI->db->trans_start();
 
-        $m_date_str = date('F Y', strtotime($pkg['expiry_date']));
+        $label_ts = !empty($pkg['purchase_date']) ? strtotime($pkg['purchase_date']) : (!empty($pkg['expiry_date']) ? strtotime($pkg['expiry_date']) : time());
+        $m_date_str = date('F Y', $label_ts);
 
         if ($wallet_deduction > 0 && $credit_deduction > 0) {
             // Split insertion
@@ -590,9 +616,9 @@ class Auto_debit_service
             // Row 1: Wallet portion
             $w_sub = round($m_rate * $wallet_ratio, 2);
             $w_gst = round($m_gst_amount * $wallet_ratio, 2);
-            $this->CI->db->insert('purchases', [
+            if (!$this->CI->db->insert('purchases', [
                 'date'         => $today,
-                'year'         => $year,
+                'year'         => $year_db,
                 'type'         => 'Monthly',
                 'period_value' => $billing_period,
                 'user_id'      => $user_id,
@@ -607,14 +633,19 @@ class Auto_debit_service
                 'status'       => 0,
                 'added_on'     => $datetime,
                 'updated_on'   => $datetime,
-            ]);
+            ])) {
+                $this->CI->db->trans_rollback();
+                $db_msg = $this->last_db_error_message();
+                log_message('error', "[Auto_debit_service] Purchase insert failed (wallet) for Customer Package ID: {$package_id}. {$db_msg}");
+                return array('status' => false, 'message' => 'Transaction failed.' . ($db_msg ? (' ' . $db_msg) : ''));
+            }
 
             // Row 2: Credit limit portion
             $c_sub = round($m_rate * $credit_ratio, 2);
             $c_gst = round($m_gst_amount * $credit_ratio, 2);
-            $this->CI->db->insert('purchases', [
+            if (!$this->CI->db->insert('purchases', [
                 'date'         => $today,
-                'year'         => $year,
+                'year'         => $year_db,
                 'type'         => 'Credit limit',
                 'period_value' => $billing_period,
                 'user_id'      => $user_id,
@@ -629,12 +660,17 @@ class Auto_debit_service
                 'status'       => 0,
                 'added_on'     => $datetime,
                 'updated_on'   => $datetime,
-            ]);
+            ])) {
+                $this->CI->db->trans_rollback();
+                $db_msg = $this->last_db_error_message();
+                log_message('error', "[Auto_debit_service] Purchase insert failed (credit) for Customer Package ID: {$package_id}. {$db_msg}");
+                return array('status' => false, 'message' => 'Transaction failed.' . ($db_msg ? (' ' . $db_msg) : ''));
+            }
         } else {
             $insert_type = ($credit_deduction > 0) ? 'Credit limit' : 'Monthly';
-            $this->CI->db->insert('purchases', [
+            if (!$this->CI->db->insert('purchases', [
                 'date'         => $today,
-                'year'         => $year,
+                'year'         => $year_db,
                 'type'         => $insert_type,
                 'period_value' => $billing_period,
                 'user_id'      => $user_id,
@@ -649,21 +685,32 @@ class Auto_debit_service
                 'status'       => 0,
                 'added_on'     => $datetime,
                 'updated_on'   => $datetime,
-            ]);
+            ])) {
+                $this->CI->db->trans_rollback();
+                $db_msg = $this->last_db_error_message();
+                log_message('error', "[Auto_debit_service] Purchase insert failed for Customer Package ID: {$package_id}. {$db_msg}");
+                return array('status' => false, 'message' => 'Transaction failed.' . ($db_msg ? (' ' . $db_msg) : ''));
+            }
         }
 
         // Keep purchase_date and expiry_date. Each row is one month; moving them caused the same month to be charged again.
-        $this->CI->db->update('customer_packages', [
-            'payment_status'    => 1,
-            'auto_debit_status' => 'Confirmed',
-            'updated_on'        => $datetime
-        ], ['id' => $package_id]);
+        if (!$this->CI->db->update(
+            'customer_packages',
+            $this->package_status_update('customer_packages', 1, 'Confirmed'),
+            ['id' => $package_id]
+        )) {
+            $this->CI->db->trans_rollback();
+            $db_msg = $this->last_db_error_message();
+            log_message('error', "[Auto_debit_service] Package update failed for Customer Package ID: {$package_id}. {$db_msg}");
+            return array('status' => false, 'message' => 'Transaction failed.' . ($db_msg ? (' ' . $db_msg) : ''));
+        }
 
         $this->CI->db->trans_complete();
 
         if ($this->CI->db->trans_status() === false) {
-            log_message('error', "[Auto_debit_service] Transaction failed for Customer Package ID: {$package_id}");
-            return array('status' => false, 'message' => 'Transaction failed.');
+            $db_msg = $this->last_db_error_message();
+            log_message('error', "[Auto_debit_service] Transaction failed for Customer Package ID: {$package_id}. {$db_msg}");
+            return array('status' => false, 'message' => 'Transaction failed.' . ($db_msg ? (' ' . $db_msg) : ''));
         }
 
         log_message('info', "[Auto_debit_service] SUCCESS auto-debit for Account Work Package ID: {$package_id}. Wallet: ₹{$wallet_deduction}, Credit: ₹{$credit_deduction}.");
@@ -946,6 +993,48 @@ class Auto_debit_service
 
         log_message('info', "[Auto_debit_service] SUCCESS turnover auto-debit for Accountancy ID: {$acct_row['id']}. Wallet: ₹{$wallet_deduction}, Credit: ₹{$credit_deduction}.");
         return array('status' => true, 'message' => 'Turnover auto-debit successful.');
+    }
+
+    /**
+     * purchases.year / invoices.year are often varchar(8). Normalize safely.
+     */
+    private function normalize_year_value($year)
+    {
+        $year = preg_replace('/\D+/', '', (string)$year);
+        if ($year === '') {
+            $year = date('Y');
+        }
+        if (strlen($year) > 8) {
+            $year = substr($year, 0, 8);
+        }
+        return $year;
+    }
+
+    /**
+     * Build package status update payload, skipping missing auto_debit_status column.
+     */
+    private function package_status_update($table, $payment_status, $auto_debit_status, $extra = array())
+    {
+        $data = array_merge($extra, [
+            'payment_status' => (int)$payment_status,
+            'updated_on'     => date('Y-m-d H:i:s'),
+        ]);
+        if ($this->CI->db->field_exists('auto_debit_status', $table)) {
+            $data['auto_debit_status'] = $auto_debit_status;
+        }
+        return $data;
+    }
+
+    /**
+     * Last DB error message for clearer Transaction failed responses.
+     */
+    private function last_db_error_message()
+    {
+        $err = $this->CI->db->error();
+        if (!empty($err['message'])) {
+            return trim((string)$err['message']);
+        }
+        return '';
     }
 
     /**

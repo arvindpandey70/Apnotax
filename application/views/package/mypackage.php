@@ -881,13 +881,16 @@ if (!empty($service_packages)) {
             }
             $expiry_ts = !empty($package['expiry_date']) ? strtotime($package['expiry_date']) : 0;
             $is_expired = $expiry_ts && $expiry_ts <= time();
-            $is_unpaid = empty($package['payment_status']) || $package['payment_status'] == 0;
+            $is_unpaid = empty($package['payment_status']) || $package['payment_status'] == 0
+                || (($package['auto_debit_status'] ?? '') === 'Pending');
 
-            // Determine status
-            if ($is_expired && $is_unpaid) {
-                $status_class = 'state-overdue';
+            // Determine status — unpaid must never look like Paid/Active
+            if ($is_unpaid) {
+                $status_class = $is_expired ? 'state-overdue' : 'state-overdue';
                 $status_icon = 'fe-alert-circle';
-                $status_label = ($pkg_type == 'Monthly') ? 'Pending' : 'Expired – Renew';
+                $status_label = $is_expired
+                    ? (($pkg_type == 'Monthly') ? 'Pending' : 'Expired – Renew')
+                    : 'Unpaid';
             } else {
                 $status_class = 'state-paid';
                 $status_icon = 'fe-check-circle';
@@ -895,7 +898,7 @@ if (!empty($service_packages)) {
             }
         ?>
             <!-- ── Already selected ── -->
-            <div class="acct-status-row" style="border-left-color: <?= $is_expired && $is_unpaid ? '#dc3545' : '#28a745' ?>;">
+            <div class="acct-status-row" style="border-left-color: <?= $is_unpaid ? '#dc3545' : '#28a745' ?>;">
                 <div class="acct-status-body">
                     <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-2">
                         <div class="d-flex align-items-center flex-wrap gap-2">

@@ -948,10 +948,15 @@ if (!empty($service_packages)) {
                                 <i class="fe fe-calendar me-1 text-muted"></i>
                                 Selected: <strong><?= date('d M Y', strtotime($package['added_on'])) ?></strong>
                             </span>
-                            <?php if (!empty($package['year'])) : ?>
+                            <?php if (!empty($package['year'])) :
+                                $year_display = (string)$package['year'];
+                                if (strlen($year_display) === 8 && ctype_digit($year_display)) {
+                                    $year_display = substr($year_display, 0, 4) . '-' . substr($year_display, 4, 4);
+                                }
+                            ?>
                                 <span>
                                     <i class="fe fe-file-text me-1 text-muted"></i>
-                                    Year: <strong><?= htmlspecialchars($package['year']) ?></strong>
+                                    Year: <strong><?= htmlspecialchars($year_display) ?></strong>
                                 </span>
                             <?php endif; ?>
                             <?php if (!empty($package['expiry_date'])) : ?>

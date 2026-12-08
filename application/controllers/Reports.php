@@ -90,6 +90,104 @@ class Reports extends CI_Controller
     }
 
     /**
+     * Build synthetic purchase rows from service_packages so billed GST/ITR/etc.
+     * packages appear in otherfee/payment before auto-debit creates purchases.
+     * Amounts are base rates (GST is applied on the payment page).
+     */
+    private function synthesize_service_package_purchases($user_id, $firm_id, $year, $existing_purchases = array())
+    {
+        $seen = array();
+        if (!empty($existing_purchases)) {
+            foreach ($existing_purchases as $p) {
+                $sid = (string)($p['service_id'] ?? '');
+                if ($sid === '' || $sid === '1') {
+                    continue;
+                }
+                $ym = !empty($p['date']) ? date('Y-m', strtotime($p['date'])) : '';
+                if ($ym === '') {
+                    continue;
+                }
+                $seen[$sid . '|' . $ym] = true;
+            }
+        }
+
+        $this->db->where(array(
+            'user_id' => $user_id,
+            'firm_id' => $firm_id,
+            'year'    => $year,
+        ));
+        $this->db->group_start()
+            ->where('request', 0)
+            ->or_where('request IS NULL', null, false)
+            ->group_end();
+        $packages = $this->db->get('service_packages')->result_array();
+        if (empty($packages)) {
+            return array();
+        }
+
+        $entries = array();
+        foreach ($packages as $pkg) {
+            $s_ids = array_filter(array_map('trim', explode(',', (string)($pkg['service_ids'] ?? ''))));
+            if (empty($s_ids)) {
+                continue;
+            }
+
+            $opt_data = array();
+            if (!empty($pkg['service_option_ids'])) {
+                $decoded = json_decode($pkg['service_option_ids'], true);
+                if (is_array($decoded)) {
+                    $opt_data = $decoded;
+                }
+            }
+
+            $services = $this->master->getservices("status='1' AND id IN ('" . implode("','", $s_ids) . "')");
+            if (empty($services)) {
+                continue;
+            }
+
+            $date_str = !empty($pkg['purchase_date'])
+                ? date('Y-m-d', strtotime($pkg['purchase_date']))
+                : date('Y-m-d');
+            $ym = date('Y-m', strtotime($date_str));
+
+            foreach ($services as $svc) {
+                $sid = (string)$svc['id'];
+                if ($sid === '1') {
+                    continue;
+                }
+                $key = $sid . '|' . $ym;
+                if (isset($seen[$key])) {
+                    continue;
+                }
+
+                $rate = isset($svc['rate']) ? (float)$svc['rate'] : 0.0;
+                if (!empty($opt_data[$svc['id']])) {
+                    $opt = $this->master->getserviceoptions(array('id' => $opt_data[$svc['id']], 'status' => 1), 'single');
+                    if (!empty($opt['rate'])) {
+                        $rate = (float)$opt['rate'];
+                    }
+                }
+                if ($rate <= 0) {
+                    continue;
+                }
+
+                $seen[$key] = true;
+                $entries[] = array(
+                    'service_id' => $sid,
+                    'service'    => $svc['name'],
+                    'date'       => $date_str,
+                    'amount'     => $rate,
+                    'user_id'    => $user_id,
+                    'firm_id'    => $firm_id,
+                    'year'       => $year,
+                );
+            }
+        }
+
+        return $entries;
+    }
+
+    /**
      * Get accountancy report data and calculations for a user, firm, and financial year.
      * Shared by index() (Accounting Mode), payment() (Accounting Pay), and processpayment().
      */
@@ -254,19 +352,21 @@ class Reports extends CI_Controller
                 $single_date = !empty($single['date']) ? $single['date'] : '';
                 $ym = !empty($single_date) ? date('Y-m', strtotime($single_date)) : '';
 
-                // Accounting Fee is strictly for turnover-based packages.
-                // For Monthly package, the monthly fee is shown in Other Fee!
-                $acc_fees = 0;
-                $other_fee = $monthly_single_rate;
+                // Monthly Account Work is accountancy → Accounts Fee.
+                // GST/ITR service packages stay in Other Fee (via other_fee_by_month on payment page).
+                $acc_fees = $monthly_single_rate;
+                $other_fee = 0;
+                $total_fees += $acc_fees;
                 $total_other += $other_fee;
 
-                $gross_total = round($outstanding + $acc_fees + $other_fee, 2);
+                $month_due = round($acc_fees + $other_fee, 2);
+                $gross_total = round($outstanding + $month_due, 2);
 
                 // Check payment from acc_payment, purchases, or customer_packages
                 $paid = !empty($single['paid']) ? (float)$single['paid'] : 0;
                 // In monthly package, paid amount for this month should not exceed the package rate (ignores old turnover payments)
-                if ($paid > $other_fee) {
-                    $paid = $other_fee;
+                if ($paid > $month_due) {
+                    $paid = $month_due;
                 }
                 $payment_date = !empty($single['payment_date']) ? $single['payment_date'] : null;
 
@@ -280,13 +380,13 @@ class Reports extends CI_Controller
                 if ($paid <= 0 && !empty($ym) && isset($monthly_pkgs_by_ym[$ym])) {
                     $is_pkg_paid = !empty($monthly_pkgs_by_ym[$ym]['payment_status']) || ($monthly_pkgs_by_ym[$ym]['auto_debit_status'] ?? '') === 'Confirmed' || ($single['auto_debit_status'] ?? '') === 'Confirmed';
                     if ($is_pkg_paid) {
-                        $paid = $other_fee;
+                        $paid = $month_due;
                         $payment_date = !empty($monthly_pkgs_by_ym[$ym]['updated_on']) ? $monthly_pkgs_by_ym[$ym]['updated_on'] : (!empty($monthly_pkgs_by_ym[$ym]['purchase_date']) ? $monthly_pkgs_by_ym[$ym]['purchase_date'] : null);
                     }
                 }
 
-                if ($paid > $other_fee) {
-                    $paid = $other_fee;
+                if ($paid > $month_due) {
+                    $paid = $month_due;
                 }
 
                 // Due date
@@ -297,7 +397,7 @@ class Reports extends CI_Controller
                     $due_date_raw = $single['due_date'];
                 }
 
-                $is_paid_month = ($paid >= ($acc_fees + $other_fee));
+                $is_paid_month = ($paid >= $month_due);
                 $penalty = 0;
                 $display_penalty = 0;
                 $days = 0;
@@ -933,6 +1033,15 @@ class Reports extends CI_Controller
                 }
             }
         }
+
+        // 3. Include billed service packages (GST Return, ITR, etc.) even before auto-debit
+        $service_pkg_entries = $this->synthesize_service_package_purchases($user['id'], $firm_id, $year, $purchases);
+        if (!empty($service_pkg_entries)) {
+            foreach ($service_pkg_entries as $entry) {
+                $purchases[] = $entry;
+            }
+        }
+
         $services = $this->master->getservices();
         $report = array();
         $row = array('service' => 'Service');
@@ -2064,6 +2173,10 @@ class Reports extends CI_Controller
         $data['igst_amount'] = $igst_amount;
         $data['states_match'] = $states_match;
 
+        // Auto-debit unpaid service packages before building Other Fee (same as Account Work)
+        $this->load->library('auto_debit_service');
+        $this->auto_debit_service->process_user_pending_auto_debits($user_id);
+
         // Fetch other fee (non-accountancy purchases) grouped by month for payment page
         $years_data = getyearmonthvalues($year);
         $purchases_where = array(
@@ -2074,21 +2187,155 @@ class Reports extends CI_Controller
         );
         $other_purchases_db = $this->service->getpurchases($purchases_where);
         $other_fee_by_month = array();
+        $paid_other_fee_by_month = array();
+        $paid_other_fee_date_by_month = array();
         $total_other_fee = 0;
+        $purchases_for_synth = array();
         if (!empty($other_purchases_db)) {
             foreach ($other_purchases_db as $p) {
                 if ((string)$p['service_id'] === '1') continue; // Skip accountancy service
+                $purchases_for_synth[] = $p;
                 $ym = !empty($p['date']) ? date('Y-m', strtotime($p['date'])) : '';
                 if (empty($ym)) continue;
+                // Prefer base/subtotal so payment page GST is not applied twice
+                $amt = (!empty($p['subtotal']) && (float)$p['subtotal'] > 0)
+                    ? (float)$p['subtotal']
+                    : (float)$p['amount'];
                 if (!isset($other_fee_by_month[$ym])) {
                     $other_fee_by_month[$ym] = 0;
                 }
-                $other_fee_by_month[$ym] += round(floatval($p['amount']), 2);
-                $total_other_fee += round(floatval($p['amount']), 2);
+                if (!isset($paid_other_fee_by_month[$ym])) {
+                    $paid_other_fee_by_month[$ym] = 0;
+                }
+                $other_fee_by_month[$ym] += round($amt, 2);
+                $paid_other_fee_by_month[$ym] += round($amt, 2);
+                $total_other_fee += round($amt, 2);
+                $pay_ts = !empty($p['date']) ? strtotime($p['date']) : false;
+                if ($pay_ts && (empty($paid_other_fee_date_by_month[$ym]) || $pay_ts > strtotime($paid_other_fee_date_by_month[$ym]))) {
+                    $paid_other_fee_date_by_month[$ym] = date('Y-m-d', $pay_ts);
+                }
             }
         }
+
+        // Include billed service packages that do not yet have purchase rows
+        $service_pkg_entries = $this->synthesize_service_package_purchases($user_id, $firm_id, $year, $purchases_for_synth);
+        $unpaid_other_fee_by_month = array();
+        if (!empty($service_pkg_entries)) {
+            foreach ($service_pkg_entries as $entry) {
+                $ym = !empty($entry['date']) ? date('Y-m', strtotime($entry['date'])) : '';
+                if ($ym === '') {
+                    continue;
+                }
+                $amt = round((float)$entry['amount'], 2);
+                if (!isset($other_fee_by_month[$ym])) {
+                    $other_fee_by_month[$ym] = 0;
+                }
+                if (!isset($unpaid_other_fee_by_month[$ym])) {
+                    $unpaid_other_fee_by_month[$ym] = 0;
+                }
+                $other_fee_by_month[$ym] += $amt;
+                $unpaid_other_fee_by_month[$ym] += $amt;
+                $total_other_fee += $amt;
+            }
+        }
+
         $data['other_fee_by_month'] = $other_fee_by_month;
         $data['total_other_fee'] = round($total_other_fee, 2);
+
+        // Show months that only have service-package Other Fee (e.g. Dec GST/ITR)
+        // without changing Monthly Account Work unpaid / processpayment logic.
+        $payment_records = !empty($data['payment_records']) ? $data['payment_records'] : array();
+        $existing_yms = array();
+        foreach ($payment_records as $rec) {
+            if (!empty($rec['date'])) {
+                $existing_yms[date('Y-m', strtotime($rec['date']))] = true;
+            }
+        }
+
+        $fy_start_ts = strtotime($years_data['year1'] . '-04-01');
+        $fy_end_ts   = strtotime($years_data['year2'] . '-03-31');
+        $has_service_package_dues = false;
+
+        foreach ($other_fee_by_month as $ym => $amt) {
+            $amt = round((float)$amt, 2);
+            if ($amt <= 0 || isset($existing_yms[$ym])) {
+                continue;
+            }
+
+            $m_date = $ym . '-01';
+            $m_ts = strtotime($m_date);
+            if ($m_ts === false || $m_ts < $fy_start_ts || $m_ts > $fy_end_ts) {
+                continue;
+            }
+
+            $pkg_gst = $gst_enabled ? round($amt * ($gst_rate / 100), 2) : 0;
+            $row_total = round($amt + $pkg_gst, 2);
+            $due_raw = date('Y-m-28', strtotime('+1 month', $m_ts));
+            $unpaid_amt = isset($unpaid_other_fee_by_month[$ym]) ? round((float)$unpaid_other_fee_by_month[$ym], 2) : 0;
+            $is_pkg_paid = ($unpaid_amt <= 0 && !empty($paid_other_fee_by_month[$ym]));
+
+            if ($is_pkg_paid) {
+                $pay_date_raw = !empty($paid_other_fee_date_by_month[$ym]) ? $paid_other_fee_date_by_month[$ym] : $m_date;
+                $pay_date_fmt = date('d-m-Y', strtotime($pay_date_raw));
+                $payment_records[] = array(
+                    'id'                      => 0,
+                    'date'                    => $m_date,
+                    'month'                   => date('F-y', $m_ts),
+                    'due_date'                => date('d-m-Y F', strtotime($due_raw)),
+                    'outstanding'             => 0,
+                    'gto'                     => 0,
+                    'acc_fees'                => 0,
+                    'other_fee'               => 0,
+                    'penalty'                 => 0,
+                    'display_penalty'         => 0,
+                    'gross_total'             => $row_total,
+                    'total'                   => $row_total,
+                    'paid'                    => $row_total,
+                    'balance'                 => 0,
+                    'days'                    => 0,
+                    'display_days'            => 0,
+                    'due_days'                => 0,
+                    'auto_debit_status'       => 'Confirmed',
+                    'auto_debit_status_label' => '<span class="badge bg-success">Confirmed</span>',
+                    'action_date'             => '<span class="text-success font-weight-bold"><i class="fa fa-check-circle"></i> Confirmed<br><small>' . $pay_date_fmt . '</small></span>',
+                    'service_package_only'    => true,
+                );
+            } else {
+                $has_service_package_dues = true;
+                $payment_records[] = array(
+                    'id'                      => 0,
+                    'date'                    => $m_date,
+                    'month'                   => date('F-y', $m_ts),
+                    'due_date'                => date('d-m-Y F', strtotime($due_raw)),
+                    'outstanding'             => 0,
+                    'gto'                     => 0,
+                    'acc_fees'                => 0,
+                    'other_fee'               => 0,
+                    'penalty'                 => 0,
+                    'display_penalty'         => 0,
+                    'gross_total'             => $row_total,
+                    'total'                   => $row_total,
+                    'paid'                    => 0,
+                    'balance'                 => $row_total,
+                    'days'                    => 0,
+                    'display_days'            => 0,
+                    'due_days'                => 0,
+                    'auto_debit_status'       => 'Pending',
+                    'auto_debit_status_label' => '<span class="badge bg-warning text-dark">Pending</span>',
+                    'action_date'             => '<a href="' . base_url('package/') . '" class="text-primary"><i class="fa fa-external-link"></i> Pay from My Package</a>',
+                    'service_package_only'    => true,
+                );
+            }
+        }
+
+        if (!empty($payment_records)) {
+            usort($payment_records, function ($a, $b) {
+                return strtotime($a['date'] ?? '1970-01-01') <=> strtotime($b['date'] ?? '1970-01-01');
+            });
+        }
+
+        $data['payment_records'] = $payment_records;
+        $data['has_service_package_dues'] = $has_service_package_dues;
 
         $this->load->model('Wallet_model', 'wallet');
         $data['wallet_balance'] = (float)$this->wallet->getwalletbalance($user_id);

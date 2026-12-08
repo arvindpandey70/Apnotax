@@ -645,15 +645,23 @@ class Package extends CI_Controller
                 $firm_id  = !empty($spkg['firm_id']) ? $spkg['firm_id'] : $firm_id;
                 $year     = !empty($spkg['year']) ? $spkg['year'] : $year;
                 $pkg_type = $spkg['package_type'] ?? '';
+                $s_ids    = array_values(array_filter(array_map('trim', explode(',', (string)($spkg['service_ids'] ?? '')))));
 
-                // Find associated purchases for this service package
+                // Find associated purchases for this service package.
+                // Auto-debit may store type as package_type (wallet) OR "Credit limit".
                 $this->db->select('id')
                          ->where('user_id', $user['id'])
                          ->where('firm_id', $firm_id)
                          ->where('year', $year)
                          ->where('service_id !=', 1);
+                if (!empty($s_ids)) {
+                    $this->db->where_in('service_id', $s_ids);
+                }
                 if (!empty($pkg_type)) {
-                    $this->db->where('type', $pkg_type);
+                    $this->db->group_start()
+                             ->where('type', $pkg_type)
+                             ->or_where('type', 'Credit limit')
+                             ->group_end();
                 }
                 $p_res = $this->db->get('purchases');
                 $p_ids = ($p_res && is_object($p_res)) ? array_column($p_res->result_array(), 'id') : [];
@@ -662,11 +670,20 @@ class Package extends CI_Controller
                     $this->db->where('user_id', $user['id'])->where_in('purchase_id', $p_ids)->delete('credit_purchases');
                     $this->db->where_in('id', $p_ids)->delete('purchases');
                 } else {
-                    $del_p = ['user_id' => $user['id'], 'firm_id' => $firm_id, 'year' => $year, 'service_id !=' => 1];
-                    if (!empty($pkg_type)) {
-                        $del_p['type'] = $pkg_type;
+                    $this->db->where('user_id', $user['id'])
+                             ->where('firm_id', $firm_id)
+                             ->where('year', $year)
+                             ->where('service_id !=', 1);
+                    if (!empty($s_ids)) {
+                        $this->db->where_in('service_id', $s_ids);
                     }
-                    $this->db->delete('purchases', $del_p);
+                    if (!empty($pkg_type)) {
+                        $this->db->group_start()
+                                 ->where('type', $pkg_type)
+                                 ->or_where('type', 'Credit limit')
+                                 ->group_end();
+                    }
+                    $this->db->delete('purchases');
                 }
 
                 $this->db->delete('service_packages', ['id' => $spkg['id']]);

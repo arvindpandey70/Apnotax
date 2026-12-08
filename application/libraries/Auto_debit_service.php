@@ -255,7 +255,7 @@ class Auto_debit_service
 
         // Check idempotency: Ensure this specific billing period for this service package hasn't already been charged
         $dup_check = $this->CI->db
-            ->select('id')
+            ->select('id, amount')
             ->from('purchases')
             ->where([
                 'user_id' => $user_id,
@@ -264,7 +264,14 @@ class Auto_debit_service
             ])
             ->where_in('service_id', $s_ids)
             ->get();
+        $dup_paid = 0.0;
         if ($dup_check && $dup_check->num_rows() > 0) {
+            foreach ($dup_check->result_array() as $dup_row) {
+                $dup_paid += (float)($dup_row['amount'] ?? 0);
+            }
+        }
+        // Only treat as already paid when existing purchases actually cover the required amount
+        if ($dup_paid + 0.009 >= $total_required_amount) {
             // Already charged for this period — mark confirmed; only advance expiry on renewal
             $update_dup = [
                 'payment_status'    => 1,
@@ -515,13 +522,19 @@ class Auto_debit_service
         $billing_period = date('Ym', strtotime($pkg['expiry_date']));
 
         // Check idempotency: Ensure this specific billing period for Account Work hasn't been charged yet
-        $dup_check = $this->CI->db->get_where('purchases', [
+        $dup_check = $this->CI->db->select('id, amount')->get_where('purchases', [
             'user_id' => $user_id,
             'firm_id' => $firm_id,
             'service_id' => 1,
             'period_value' => $billing_period
         ]);
+        $dup_paid = 0.0;
         if ($dup_check && $dup_check->num_rows() > 0) {
+            foreach ($dup_check->result_array() as $dup_row) {
+                $dup_paid += (float)($dup_row['amount'] ?? 0);
+            }
+        }
+        if ($dup_paid + 0.009 >= $m_total_amount) {
             $this->CI->db->update('customer_packages', [
                 'payment_status'    => 1,
                 'auto_debit_status' => 'Confirmed',

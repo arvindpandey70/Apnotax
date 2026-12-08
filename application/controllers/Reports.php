@@ -271,10 +271,41 @@ class Reports extends CI_Controller
                 'service_id' => 1
             ])->result_array();
             $purchases_by_ym = [];
+            $purchase_paid_by_billing_ym = [];
+            $upfront_account_work_paid = 0.0;
             foreach ($purchases_accountancy as $pa) {
+                $p_amt = round((float)($pa['amount'] ?? 0), 2);
+                if ($p_amt <= 0) {
+                    continue;
+                }
                 if (!empty($pa['date'])) {
                     $ym = date('Y-m', strtotime($pa['date']));
-                    $purchases_by_ym[$ym] = $pa;
+                    if (!isset($purchases_by_ym[$ym])) {
+                        $purchases_by_ym[$ym] = $pa;
+                    } else {
+                        $purchases_by_ym[$ym]['amount'] = round((float)$purchases_by_ym[$ym]['amount'] + $p_amt, 2);
+                    }
+                }
+
+                $period_val = trim((string)($pa['period_value'] ?? ''));
+                if ($period_val !== '' && preg_match('/^(\d{4})(\d{2})$/', $period_val, $pm)) {
+                    // Auto-debit period_value is expiry Ym (= billing month + 1)
+                    $exp_y = (int)$pm[1];
+                    $exp_m = (int)$pm[2];
+                    $bill_m = $exp_m - 1;
+                    $bill_y = $exp_y;
+                    if ($bill_m < 1) {
+                        $bill_m = 12;
+                        $bill_y--;
+                    }
+                    $bill_ym = sprintf('%04d-%02d', $bill_y, $bill_m);
+                    if (!isset($purchase_paid_by_billing_ym[$bill_ym])) {
+                        $purchase_paid_by_billing_ym[$bill_ym] = 0.0;
+                    }
+                    $purchase_paid_by_billing_ym[$bill_ym] += $p_amt;
+                } else {
+                    // Upfront combined Account Work purchase (no period) can cover selected months
+                    $upfront_account_work_paid += $p_amt;
                 }
             }
 
@@ -370,6 +401,10 @@ class Reports extends CI_Controller
                 }
                 $payment_date = !empty($single['payment_date']) ? $single['payment_date'] : null;
 
+                if ($paid <= 0 && !empty($ym) && isset($purchase_paid_by_billing_ym[$ym]) && $purchase_paid_by_billing_ym[$ym] > 0) {
+                    $paid = (float)$purchase_paid_by_billing_ym[$ym];
+                }
+
                 if ($paid <= 0 && !empty($ym) && isset($purchases_by_ym[$ym])) {
                     $paid = (float)$purchases_by_ym[$ym]['amount'];
                     if (!empty($purchases_by_ym[$ym]['date'])) {
@@ -377,11 +412,50 @@ class Reports extends CI_Controller
                     }
                 }
 
+                // Never trust payment_status alone. Require real purchase/acc_payment coverage,
+                // otherwise low credit can still show full months as Paid/Confirmed.
                 if ($paid <= 0 && !empty($ym) && isset($monthly_pkgs_by_ym[$ym])) {
-                    $is_pkg_paid = !empty($monthly_pkgs_by_ym[$ym]['payment_status']) || ($monthly_pkgs_by_ym[$ym]['auto_debit_status'] ?? '') === 'Confirmed' || ($single['auto_debit_status'] ?? '') === 'Confirmed';
-                    if ($is_pkg_paid) {
-                        $paid = $month_due;
-                        $payment_date = !empty($monthly_pkgs_by_ym[$ym]['updated_on']) ? $monthly_pkgs_by_ym[$ym]['updated_on'] : (!empty($monthly_pkgs_by_ym[$ym]['purchase_date']) ? $monthly_pkgs_by_ym[$ym]['purchase_date'] : null);
+                    $pkg_row = $monthly_pkgs_by_ym[$ym];
+                    $status_paid = !empty($pkg_row['payment_status'])
+                        || (($pkg_row['auto_debit_status'] ?? '') === 'Confirmed')
+                        || (($single['auto_debit_status'] ?? '') === 'Confirmed');
+                    if ($status_paid) {
+                        $month_need = round($month_due * 1.0, 2); // base fee; GST may be outside this column
+                        $covered_amt = 0.0;
+                        if (!empty($purchase_paid_by_billing_ym[$ym])) {
+                            $covered_amt = max($covered_amt, (float)$purchase_paid_by_billing_ym[$ym]);
+                        }
+                        if (!empty($purchases_by_ym[$ym]['amount'])) {
+                            $covered_amt = max($covered_amt, (float)$purchases_by_ym[$ym]['amount']);
+                        }
+                        if (!empty($single['paid'])) {
+                            $covered_amt = max($covered_amt, (float)$single['paid']);
+                        }
+
+                        $months_count = max(1, count($monthly_pkgs_by_ym));
+                        // Upfront row is usually base+GST; compare against total base dues for selected months
+                        $upfront_covers = ($upfront_account_work_paid + 0.009) >= round($month_due * $months_count, 2);
+
+                        if (($covered_amt + 0.009) >= $month_need || $upfront_covers) {
+                            $paid = $month_due;
+                            $payment_date = !empty($pkg_row['updated_on'])
+                                ? $pkg_row['updated_on']
+                                : (!empty($pkg_row['purchase_date']) ? $pkg_row['purchase_date'] : null);
+                        } else {
+                            // Stale Confirmed/payment_status without enough money movement
+                            if (!empty($pkg_row['id']) && (!empty($pkg_row['payment_status']) || ($pkg_row['auto_debit_status'] ?? '') === 'Confirmed')) {
+                                $reset_pkg = [
+                                    'payment_status' => 0,
+                                    'updated_on'     => date('Y-m-d H:i:s')
+                                ];
+                                if ($this->db->field_exists('auto_debit_status', 'customer_packages')) {
+                                    $reset_pkg['auto_debit_status'] = 'Pending';
+                                }
+                                $this->db->where('id', (int)$pkg_row['id'])->update('customer_packages', $reset_pkg);
+                                $monthly_pkgs_by_ym[$ym]['payment_status'] = 0;
+                                $monthly_pkgs_by_ym[$ym]['auto_debit_status'] = 'Pending';
+                            }
+                        }
                     }
                 }
 

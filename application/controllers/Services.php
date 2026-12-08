@@ -274,23 +274,29 @@ class Services extends CI_Controller
                         $m_month = (int)date('m', strtotime($m_date));
                         $m_year  = (int)date('Y', strtotime($m_date));
 
-                        // 1. Check acc_payment table
+                        $month_need = (float)($_acpkg['amount'] ?? 0);
+                        if ($month_need <= 0) {
+                            $month_need = (float)($_acpkg['bill_amount'] ?? 0);
+                        }
+
+                        // 1. Check acc_payment table (sum — partial rows must fully cover month)
                         $acc_pay = $this->db->query(
-                            "SELECT id, amount FROM " . $this->db->dbprefix('acc_payment') . " 
-                             WHERE user_id = ? AND firm_id = ? AND MONTH(acc_date) = ? AND YEAR(acc_date) = ? LIMIT 1",
+                            "SELECT COALESCE(SUM(amount),0) AS amount FROM " . $this->db->dbprefix('acc_payment') . " 
+                             WHERE user_id = ? AND firm_id = ? AND MONTH(acc_date) = ? AND YEAR(acc_date) = ?",
                             [$user['id'], $firm_id, $m_month, $m_year]
                         )->row_array();
 
                         // 2. Check purchases table (service_id = 1)
-                        if (empty($acc_pay)) {
+                        if (empty($acc_pay) || (float)$acc_pay['amount'] <= 0) {
                             $acc_pay = $this->db->query(
-                                "SELECT id, amount FROM " . $this->db->dbprefix('purchases') . " 
-                                 WHERE user_id = ? AND firm_id = ? AND service_id = 1 AND MONTH(date) = ? AND YEAR(date) = ? LIMIT 1",
+                                "SELECT COALESCE(SUM(amount),0) AS amount FROM " . $this->db->dbprefix('purchases') . " 
+                                 WHERE user_id = ? AND firm_id = ? AND service_id = 1 AND MONTH(date) = ? AND YEAR(date) = ?",
                                 [$user['id'], $firm_id, $m_month, $m_year]
                             )->row_array();
                         }
 
-                        if (!empty($acc_pay) && (float)$acc_pay['amount'] > 0) {
+                        // Require real coverage — do not mark Paid on tiny leftover purchase rows
+                        if (!empty($acc_pay) && $month_need > 0 && ((float)$acc_pay['amount'] + 0.009) >= $month_need) {
                             $_acpkg['payment_status'] = 1;
                             $_acpkg['auto_debit_status'] = 'Confirmed';
                             $is_unpaid = false;
@@ -350,23 +356,29 @@ class Services extends CI_Controller
                         $m_month = (int)date('m', strtotime($m_date));
                         $m_year  = (int)date('Y', strtotime($m_date));
 
-                        // 1. Check acc_payment table
+                        $month_need = (float)($_acpkg['amount'] ?? 0);
+                        if ($month_need <= 0) {
+                            $month_need = (float)($_acpkg['bill_amount'] ?? 0);
+                        }
+
+                        // 1. Check acc_payment table (sum — partial rows must fully cover month)
                         $acc_pay = $this->db->query(
-                            "SELECT id, amount FROM " . $this->db->dbprefix('acc_payment') . " 
-                             WHERE user_id = ? AND firm_id = ? AND MONTH(acc_date) = ? AND YEAR(acc_date) = ? LIMIT 1",
+                            "SELECT COALESCE(SUM(amount),0) AS amount FROM " . $this->db->dbprefix('acc_payment') . " 
+                             WHERE user_id = ? AND firm_id = ? AND MONTH(acc_date) = ? AND YEAR(acc_date) = ?",
                             [$user['id'], $firm_id, $m_month, $m_year]
                         )->row_array();
 
                         // 2. Check purchases table (service_id = 1)
-                        if (empty($acc_pay)) {
+                        if (empty($acc_pay) || (float)$acc_pay['amount'] <= 0) {
                             $acc_pay = $this->db->query(
-                                "SELECT id, amount FROM " . $this->db->dbprefix('purchases') . " 
-                                 WHERE user_id = ? AND firm_id = ? AND service_id = 1 AND MONTH(date) = ? AND YEAR(date) = ? LIMIT 1",
+                                "SELECT COALESCE(SUM(amount),0) AS amount FROM " . $this->db->dbprefix('purchases') . " 
+                                 WHERE user_id = ? AND firm_id = ? AND service_id = 1 AND MONTH(date) = ? AND YEAR(date) = ?",
                                 [$user['id'], $firm_id, $m_month, $m_year]
                             )->row_array();
                         }
 
-                        if (!empty($acc_pay) && (float)$acc_pay['amount'] > 0) {
+                        // Require real coverage — do not mark Paid on tiny leftover purchase rows
+                        if (!empty($acc_pay) && $month_need > 0 && ((float)$acc_pay['amount'] + 0.009) >= $month_need) {
                             $_acpkg['payment_status'] = 1;
                             $_acpkg['auto_debit_status'] = 'Confirmed';
                             $is_unpaid = false;
@@ -2121,8 +2133,19 @@ class Services extends CI_Controller
                                 $this->load->library('auto_debit_service');
                                 $this->auto_debit_service->process_user_pending_auto_debits($user['id']);
 
-                                $pm_text = ($c_deduct > 0 && $w_deduct > 0) ? ' (deducted from Wallet & Credit Limit)' : (($c_deduct > 0) ? ' (deducted from Credit Limit)' : '');
-                                $this->session->set_flashdata("msg", "Account Work Monthly package selected successfully!" . $pm_text . " Package expires on " . date('d-m-Y', strtotime($expiry_date)) . ". Amount ₹" . number_format($amount, 2) . " will be auto-debited monthly.");
+                                if ($c_deduct <= 0 && $w_deduct <= 0) {
+                                    $this->session->set_flashdata(
+                                        "err_msg",
+                                        "Account Work Monthly package selected, but payment is PENDING. Required ₹" .
+                                        number_format($total_charge, 2) .
+                                        ". Wallet: ₹" . number_format(max(0, $wallet_balance), 2) .
+                                        ", Available Credit: ₹" . number_format(max(0, $credit_balance), 2) .
+                                        ". Package is NOT marked paid until sufficient balance is available."
+                                    );
+                                } else {
+                                    $pm_text = ($c_deduct > 0 && $w_deduct > 0) ? ' (deducted from Wallet & Credit Limit)' : (($c_deduct > 0) ? ' (deducted from Credit Limit)' : ' (deducted from Wallet)');
+                                    $this->session->set_flashdata("msg", "Account Work Monthly package selected successfully!" . $pm_text . " Package expires on " . date('d-m-Y', strtotime($expiry_date)) . ". Amount ₹" . number_format($amount, 2) . " will be auto-debited monthly.");
+                                }
                             } else {
                                 $name = $package_id == 1 ? 'Accountancy Prime' : 'Accountancy Premium';
                                 $this->load->library('auto_debit_service');

@@ -464,9 +464,15 @@ class Package extends CI_Controller
             return;
         }
 
-        // Must be expired to pay/renew
+        // Allow: unpaid first bill anytime, OR renewal after expiry.
+        // Block only when already paid and not yet expired.
         $exp = !empty($pkg['expiry_date']) ? strtotime($pkg['expiry_date']) : 0;
-        if (!$exp || $exp > time()) {
+        $is_expired = $exp && $exp <= time();
+        $is_unpaid  = empty($pkg['payment_status']) || (int)$pkg['payment_status'] === 0
+            || (($pkg['auto_debit_status'] ?? '') === 'Pending')
+            || (($pkg['auto_debit_status'] ?? '') !== 'Confirmed' && (int)($pkg['payment_status'] ?? 0) === 0);
+
+        if (!$is_expired && !$is_unpaid) {
             echo json_encode(['status' => false, 'message' => 'This package has not expired yet.']);
             return;
         }
@@ -477,153 +483,33 @@ class Package extends CI_Controller
             return;
         }
 
-        $datetime    = date('Y-m-d H:i:s');
-        $today       = date('Y-m-d');
-        $firm_id     = $pkg['firm_id'];
-        $year        = $pkg['year'];
-        $package_type = $pkg['package_type'] ?? 'Yearly';
+        // Wallet / Credit Limit auto-debit (works for unpaid first bill + expired renewal)
+        $this->load->library('auto_debit_service');
+        $res = $this->auto_debit_service->attempt_service_package_auto_debit($package_id);
 
-        // ── Check customer GST setting ──────────────────────────────────
-        $customer = $this->customer->getcustomers(['t1.user_id' => $user['id']], 'single');
-        $gst_enabled = !empty($customer) && !empty($customer['gst_enabled']) && $customer['gst_enabled'] == 1;
-
-        // ── Calculate total base rate and GST distribution ───────────────
-        $total_base_rate = 0;
-        $service_rates = [];
-        $opt_data = array();
-        if (!empty($pkg['service_option_ids'])) {
-            $opt_data = json_decode($pkg['service_option_ids'], true) ?: array();
-        }
-        $services_str = $pkg['service_ids'] ?? '';
-        $s_ids = array_filter(array_map('trim', explode(',', $services_str)));
-        $services = array();
-        if (!empty($s_ids)) {
-            $services = $this->master->getservices("status='1' AND id IN ('" . implode("','", $s_ids) . "')");
-        }
-        foreach ($services as $svc) {
-            $rate = (float)$svc['rate'];
-            if (!empty($opt_data[$svc['id']])) {
-                $opt = $this->master->getserviceoptions(['id' => $opt_data[$svc['id']], 'status' => 1], 'single');
-                if (!empty($opt['rate'])) $rate = (float)$opt['rate'];
-            }
-            $service_rates[$svc['id']] = $rate;
-            $total_base_rate += $rate;
-        }
-
-        // bill_amount is already GST-inclusive when GST is enabled (see savepackage)
-        $total_gst = 0;
-        if ($gst_enabled && $total_base_rate > 0) {
-            $total_gst = round(($total_base_rate * 18) / 100, 2);
-        }
-        $total_required_amount = ($bill_amount > 0)
-            ? round($bill_amount, 2)
-            : round($total_base_rate + $total_gst, 2);
-        if ($gst_enabled && $bill_amount > 0 && $total_base_rate > 0) {
-            $total_gst = max(0, round($bill_amount - $total_base_rate, 2));
-        }
-        $wallet_balance = $this->wallet->getwalletbalance($user['id']);
-        $credit_balance = $this->wallet->get_available_credit($user['id']);
-
-        $is_credit_limit = false;
-        if ($wallet_balance >= $total_required_amount) {
-            $is_credit_limit = false;
-        } elseif ($credit_balance >= $total_required_amount) {
-            $is_credit_limit = true;
-        } else {
-            $needed = $total_required_amount - $wallet_balance;
+        if (empty($res['status'])) {
+            $wallet_balance = $this->wallet->getwalletbalance($user['id']);
+            $credit_balance = $this->wallet->get_available_credit($user['id']);
             echo json_encode([
                 'status'    => false,
-                'message'   => 'Insufficient funds. Wallet Balance: ₹' . number_format($wallet_balance, 2) . ', Credit Limit: ₹' . number_format($credit_balance, 2) . '. Required: ₹' . number_format($total_required_amount, 2) . '.',
-                'remaining' => $needed,
+                'message'   => !empty($res['message'])
+                    ? $res['message']
+                    : ('Insufficient funds. Wallet: ₹' . number_format($wallet_balance, 2) . ', Credit Limit: ₹' . number_format($credit_balance, 2) . ', Required: ₹' . number_format($bill_amount, 2) . '.'),
                 'redirect'  => base_url('mywallet/')
             ]);
             return;
         }
 
-        $insert_type = $is_credit_limit ? 'Credit limit' : $package_type;
-
-        // Insert a purchase record per service so the balance reduces automatically
-        $order_ids = array();
-        foreach ($services as $svc) {
-            $rate = $service_rates[$svc['id']];
-            $subtotal = $rate;
-            $gst_amount = 0;
-
-            // Distribute GST proportionally across services
-            if ($gst_enabled && $total_base_rate > 0 && $total_gst > 0) {
-                $gst_amount = round(($rate / $total_base_rate) * $total_gst, 2);
-            }
-
-            $amount = $subtotal + $gst_amount;
-
-            $purchase = array(
-                'date'       => $today,
-                'year'       => $year,
-                'type'       => $insert_type,
-                'user_id'    => $user['id'],
-                'service_id' => $svc['id'],
-                'firm_id'    => $firm_id,
-                'service'    => $svc['name'] . ' (Package)',
-                'rate'       => $rate,
-                'subtotal'   => $subtotal,
-                'gst_amount' => $gst_amount,
-                'gst_enabled' => $gst_enabled ? 1 : 0,
-                'amount'     => $amount,
-                'status'     => 0,   // pending – admin will mark complete
-                'added_on'   => $datetime,
-                'updated_on' => $datetime,
-            );
-            if ($this->db->insert('purchases', $purchase)) {
-                $order_ids[] = $this->db->insert_id();
-            }
-        }
-
-        // ── Recalculate expiry ─────────────────────────────────────────────
-        $new_expiry = $this->calculateExpiryDate($package_type, $services, $today);
-
-        // ── Update expiry (keep payment_status=0 so next expiry triggers renewal again)
-        $this->db->update('service_packages', [
-            'payment_status' => 0,
-            'purchase_date'  => $today,
-            'expiry_date'    => $new_expiry,
-            'updated_on'     => $datetime,
-        ], ['id' => $package_id]);
-
-        // ── Generate renewal invoice ───────────────────────────────────────
-        $customer   = $this->customer->getcustomers(['t1.user_id' => $user['id']], 'single');
-        $firm_info  = $this->customer->getfirms(['t1.id' => $firm_id], 'single');
-        $gst_on     = !empty($customer['gst_enabled']) && $customer['gst_enabled'] == 1;
-        $subtotal   = $bill_amount / ($gst_on ? 1.18 : 1);
-        $gst_amount = $gst_on ? ($bill_amount - $subtotal) : 0;
-
-        $svc_names = array_column($services, 'name');
-        try {
-            $inv = $this->invoice->create_custom_invoice([
-                'user_id'        => $user['id'],
-                'firm_id'        => $firm_id,
-                'year'           => $year,
-                'invoice_date'   => $today,
-                'billing_name'   => !empty($customer['name'])   ? $customer['name']   : $user['name'],
-                'billing_email'  => !empty($customer['email'])  ? $customer['email']  : '',
-                'billing_mobile' => !empty($customer['mobile']) ? $customer['mobile'] : '',
-                'firm_name'      => !empty($firm_info['name'])  ? $firm_info['name']  : '',
-                'firm_gstin'     => !empty($firm_info['gstin']) ? $firm_info['gstin'] : '',
-                'firm_pan'       => !empty($firm_info['pan'])   ? $firm_info['pan']   : '',
-                'service_name'   => implode(', ', $svc_names) . ' (Package Renewal)',
-                'type'           => $package_type,
-                'period_value'   => $year,
-                'subtotal'       => round($subtotal, 2),
-                'gst_rate'       => $gst_on ? 18.0 : 0.0,
-                'gst_amount'     => round($gst_amount, 2),
-                'total_amount'   => $bill_amount,
-            ]);
-        } catch (Exception $e) {
-            log_message('error', 'Package renewal invoice error: ' . $e->getMessage());
+        $pkg_after = $this->db->get_where('service_packages', ['id' => $package_id])->unbuffered_row('array');
+        $new_expiry = !empty($pkg_after['expiry_date']) ? $pkg_after['expiry_date'] : ($pkg['expiry_date'] ?? '');
+        $msg = !empty($res['message']) ? $res['message'] : 'Payment successful.';
+        if (!empty($new_expiry)) {
+            $msg = 'Payment of ₹' . number_format($bill_amount, 2) . ' successful! Package valid until ' . date('d-m-Y', strtotime($new_expiry)) . '.';
         }
 
         echo json_encode([
             'status'  => true,
-            'message' => 'Payment of ₹' . number_format($bill_amount, 2) . ' successful! Package renewed until ' . date('d-m-Y', strtotime($new_expiry)) . '.'
+            'message' => $msg
         ]);
     }
 

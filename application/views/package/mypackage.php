@@ -27,8 +27,18 @@ function payment_state($pkg)
 {
     $expiry  = !empty($pkg['expiry_date']) ? strtotime($pkg['expiry_date']) : 0;
     $expired = $expiry && $expiry <= time();
-    if ($expired) return ['label' => 'Expired – Renew',  'cls' => 'state-overdue', 'icon' => 'fe fe-alert-circle'];
-    return                ['label' => 'Active',            'cls' => 'state-active',  'icon' => 'fe fe-check-circle'];
+    $unpaid  = empty($pkg['payment_status']) || (int)$pkg['payment_status'] === 0
+        || (($pkg['auto_debit_status'] ?? '') === 'Pending');
+    if ($unpaid && $expired) {
+        return ['label' => 'Expired – Renew', 'cls' => 'state-overdue', 'icon' => 'fe fe-alert-circle'];
+    }
+    if ($unpaid) {
+        return ['label' => 'Unpaid', 'cls' => 'state-overdue', 'icon' => 'fe fe-alert-circle'];
+    }
+    if ($expired) {
+        return ['label' => 'Expired – Renew', 'cls' => 'state-overdue', 'icon' => 'fe fe-alert-circle'];
+    }
+    return ['label' => 'Active', 'cls' => 'state-active', 'icon' => 'fe fe-check-circle'];
 }
 ?>
 <!-- ══════════════════════════════════════════════════════════════════════
@@ -970,21 +980,27 @@ if (!empty($service_packages)) {
                             <?php endif; ?>
                         <?php endif; ?>
                     </div>
-                    <?php if ($is_expired && $is_unpaid) :
+                    <?php if ($is_unpaid) :
                         $bill_amount = !empty($package['bill_amount']) ? (float)$package['bill_amount'] : 0;
+                        if ($bill_amount <= 0 && !empty($package['amount'])) {
+                            $bill_amount = (float)$package['amount'];
+                        }
                     ?>
                         <div class="mt-3 p-3 bg-light border" style="border-color:#dc3545!important;">
                             <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
                                 <div>
-                                    <strong class="text-danger">Package Expired!</strong>
+                                    <strong class="text-danger"><?= $is_expired ? 'Package Expired!' : 'Payment Pending' ?></strong>
                                     <div class="text-muted" style="font-size:.85rem;">
                                         Bill amount: <strong>₹<?= number_format($bill_amount, 2) ?></strong>
+                                        <?php if (!$is_expired) : ?>
+                                            <span class="d-block">Pay now from Wallet / Credit Limit, or it will auto-debit when balance is available.</span>
+                                        <?php endif; ?>
                                     </div>
                                 </div>
                                 <button class="btn btn-danger btn-sm renew-acct-work-btn"
                                     data-pkg-id="<?= $package['id'] ?>"
                                     data-amount="<?= $bill_amount ?>">
-                                    <i class="fe fe-credit-card me-1"></i>Renew & Pay
+                                    <i class="fe fe-credit-card me-1"></i><?= $is_expired ? 'Renew & Pay' : 'Pay Now' ?>
                                 </button>
                             </div>
                         </div>

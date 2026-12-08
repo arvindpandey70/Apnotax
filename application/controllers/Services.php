@@ -644,9 +644,13 @@ class Services extends CI_Controller
             return;
         }
 
-        // Must be expired to renew
+        // Allow unpaid first bill anytime, or renewal after expiry.
+        // Block only when already paid and not yet expired.
         $exp = !empty($pkg['expiry_date']) ? strtotime($pkg['expiry_date']) : 0;
-        if (!$exp || $exp > time()) {
+        $is_expired = $exp && $exp <= time();
+        $is_unpaid  = empty($pkg['payment_status']) || (int)$pkg['payment_status'] === 0
+            || (($pkg['auto_debit_status'] ?? '') === 'Pending');
+        if (!$is_expired && !$is_unpaid) {
             echo json_encode(['status' => false, 'message' => 'This package has not expired yet.']);
             return;
         }
@@ -662,6 +666,27 @@ class Services extends CI_Controller
         $year     = $pkg['year'];
         $today    = date('Y-m-d');
         $datetime = date('Y-m-d H:i:s');
+
+        // Service packages: reuse auto-debit (wallet / credit) for unpaid + renewal
+        if (!$is_account_work) {
+            $this->load->library('auto_debit_service');
+            $res = $this->auto_debit_service->attempt_service_package_auto_debit($package_id);
+            if (empty($res['status'])) {
+                echo json_encode([
+                    'status'   => false,
+                    'message'  => !empty($res['message']) ? $res['message'] : 'Payment failed.',
+                    'redirect' => base_url('mywallet/')
+                ]);
+                return;
+            }
+            $pkg_after = $this->db->get_where('service_packages', ['id' => $package_id])->unbuffered_row('array');
+            $until = !empty($pkg_after['expiry_date']) ? date('d-m-Y', strtotime($pkg_after['expiry_date'])) : '';
+            echo json_encode([
+                'status'  => true,
+                'message' => 'Payment of ₹' . number_format($bill, 2) . ' successful!' . ($until ? (' Package valid until ' . $until . '.') : '')
+            ]);
+            return;
+        }
 
         // ── Handle Account Work packages ────────────────────────────────
         if ($is_account_work) {
@@ -679,16 +704,16 @@ class Services extends CI_Controller
                     'status'       => 1
                 ])->result_array();
 
-                // Filter for expired & unpaid packages up to the selected package (by purchase_date or id)
+                // Unpaid months up to selected package (expiry not required — pay anytime / auto-debit)
                 $pkgs_to_renew = [];
                 if (!empty($all_monthly_pkgs)) {
                     foreach ($all_monthly_pkgs as $_p) {
-                        $exp = !empty($_p['expiry_date']) ? strtotime($_p['expiry_date']) : 0;
-                        $is_unpaid = empty($_p['payment_status']) || $_p['payment_status'] == 0;
+                        $is_unpaid_row = empty($_p['payment_status']) || (int)$_p['payment_status'] === 0
+                            || (($_p['auto_debit_status'] ?? '') === 'Pending');
                         $_p_date = !empty($_p['purchase_date']) ? $_p['purchase_date'] : $today;
                         $_p_id   = (int)$_p['id'];
 
-                        if ($exp && $exp <= time() && $is_unpaid) {
+                        if ($is_unpaid_row) {
                             if (strtotime($_p_date) < strtotime($sel_pdate) || (strtotime($_p_date) == strtotime($sel_pdate) && $_p_id <= $sel_id)) {
                                 $pkgs_to_renew[] = $_p;
                             }

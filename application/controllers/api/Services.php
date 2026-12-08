@@ -960,9 +960,12 @@ class Services extends RestController
                     return;
                 }
 
-                // Must be expired to renew
+                // Allow unpaid first bill anytime, or renewal after expiry
                 $exp = !empty($pkg['expiry_date']) ? strtotime($pkg['expiry_date']) : 0;
-                if (!$exp || $exp > time()) {
+                $is_expired = $exp && $exp <= time();
+                $is_unpaid  = empty($pkg['payment_status']) || (int)$pkg['payment_status'] === 0
+                    || (($pkg['auto_debit_status'] ?? '') === 'Pending');
+                if (!$is_expired && !$is_unpaid) {
                     $this->response([
                         'status' => false,
                         'message' => 'This package has not expired yet.'
